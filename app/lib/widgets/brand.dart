@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 
 import '../theme/relic_theme.dart';
-import '../theme/tokens.dart';
 import 'relic_mark.dart';
 
 /// The full Relic logo: the gold shard + the "Relic" wordmark, matching the

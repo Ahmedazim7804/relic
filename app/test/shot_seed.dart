@@ -47,28 +47,6 @@ class StoreShotRepo extends MemoryRepo {
   /// phone (visual continuity for the cross-device beat).
   String? get manualPath => _manualPath;
 
-  // Demo-video share beat: a real ShareLink without touching the network, so
-  // the ShareDialog reaches its created-link state (URL + QR + expiry caption)
-  // deterministically. Only the extended (video) seed enables sharing.
-  @override
-  bool get canShare => extended;
-
-  @override
-  Future<ShareLink> createShare(
-    Relic r, {
-    required Duration ttl,
-    required bool oneTime,
-  }) async {
-    // A beat of "Encrypting…" before the link resolves.
-    await Future<void>.delayed(const Duration(milliseconds: 420));
-    final expires =
-        (DateTime.now().millisecondsSinceEpoch ~/ 1000) + ttl.inSeconds;
-    return ShareLink(
-      'https://relic.space/s/9f2ac4e1b7#k=Xr7Qm2',
-      expiresAt: expires,
-      oneTime: oneTime,
-    );
-  }
 
   /// Painted screenshot variants for the generated legacy-vault photos, so
   /// scrolling doesn't repeat one thumbnail. Index = uid suffix % length.

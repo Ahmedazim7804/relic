@@ -75,7 +75,6 @@ void main() {
             onCancel: () {},
             onCopy: () {},
             onDelete: () {},
-            onShare: () {},
             onSave: (t, n, u, m, c2, a, rm) async {},
           )),
       'mobileEditImage': (c) => _dialogHost(c, EditDialog(
@@ -84,7 +83,6 @@ void main() {
             onCancel: () {},
             onCopy: () {},
             onDelete: () {},
-            onShare: () {},
             onSave: (t, n, u, m, c2, a, rm) async {},
           )),
     };

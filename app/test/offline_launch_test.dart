@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hashlib/hashlib.dart' show sha256sum;
 import 'package:relic_crypto/relic_crypto.dart';
 import 'package:relic_app/data/worker_repo.dart';
 import 'package:relic_app/widgets/chrome.dart' show SyncKind;
@@ -19,6 +20,10 @@ import 'package:relic_app/widgets/chrome.dart' show SyncKind;
 // HttpClient with 400, which the outbox treats as a PERMANENT rejection and
 // drops; a discard-port baseUrl gives us a transient failure instead.
 class _RealNetwork extends HttpOverrides {}
+
+/// The owner stamp WorkerRepo writes into its cache: a hash of the server + token.
+String _acct(String base, String token) =>
+    sha256sum('$base\n$token', utf8).substring(0, 32);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -41,8 +46,6 @@ void main() {
     // the network round-trip that used to gate the whole launch.
     expect(r.masterKey, isNotNull);
     expect(r.masterKey, equals(mk));
-    expect(r.supabaseUserId, 'test-user');
-    expect(r.accountEmail, 'user@example.com');
   });
 
   test('syncing offline degrades to the offline state instead of throwing',
@@ -118,7 +121,7 @@ void main() {
     /// A device that already holds a synced vault plus one upload still queued.
     Future<void> seedCache() async {
       cacheFile().writeAsStringSync(jsonEncode({
-        'account': 'test-user',
+        'account': _acct('http://127.0.0.1:9', ''),
         'cursor': 500,
         'items': [
           await envFor('kept-1', 'first'),

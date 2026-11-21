@@ -15,6 +15,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hashlib/hashlib.dart' show sha256sum;
 import 'package:relic_crypto/relic_crypto.dart';
 import 'package:relic_app/data/local_desk_repo.dart';
 import 'package:relic_app/data/relic_db.dart';
@@ -26,6 +27,10 @@ import 'package:relic_app/widgets/chrome.dart';
 // discard-port baseUrl fails transiently (ops stay queued) instead of the
 // flutter_test 400-mock draining the outbox.
 class _RealNetwork extends HttpOverrides {}
+
+/// The owner stamp WorkerRepo writes into its cache: a hash of the server + token.
+String _acct(String base, String token) =>
+    sha256sum('$base\n$token', utf8).substring(0, 32);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -422,7 +427,7 @@ void main() {
 
     test('a cache stamped with THIS account loads normally', () async {
       cacheFile().writeAsStringSync(jsonEncode({
-        'account': 'test-user',
+        'account': _acct('http://127.0.0.1:9', 't'),
         'items': [await envFor('own-1', 'mine')],
         'outbox': [
           {'op': 'delete', 'uid': 'gone-uid', 'deleted_at': 5},
@@ -454,7 +459,7 @@ void main() {
       await r.captureText('stamp me'); // queues + persists the cache
       final j =
           jsonDecode(cacheFile().readAsStringSync()) as Map<String, dynamic>;
-      expect(j['account'], 'test-user');
+      expect(j['account'], _acct('http://127.0.0.1:9', 't'));
     });
 
     test('destroyLocalCache wipes the file and the in-memory mirror',

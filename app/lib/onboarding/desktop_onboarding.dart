@@ -129,7 +129,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
       onGranted: () {
         if (!mounted) return;
         unawaited(widget.onPinWindow?.call(true));
-        unawaited(activateSelf());
+        unawaited(activateApp());
         _go(DesktopStep.doors);
       },
     );
@@ -165,7 +165,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
     _axAsked = true;
     _axWatcher.start();
     await widget.onPinWindow?.call(false);
-    await openAccessibilityPreferences();
+    await openInputPermissionSettings();
   }
 
   String? _normalizedUrl() {
@@ -477,7 +477,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
       child: InkWell(
         onTap: _busy ? null : onTap,
         borderRadius: BorderRadius.circular(Radii.card),
-        hoverColor: c.hover,
+        hoverColor: c.surfaceHover,
         child: Container(
           padding: const EdgeInsets.all(Insets.lg),
           decoration: BoxDecoration(
@@ -493,7 +493,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
                 height: 32,
                 decoration: BoxDecoration(
                   color: c.panel,
-                  borderRadius: BorderRadius.circular(Radii.badge),
+                  borderRadius: BorderRadius.circular(Radii.chip),
                   border: Border.all(color: c.border, width: 1),
                 ),
                 alignment: Alignment.center,
@@ -587,7 +587,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
     decoration: BoxDecoration(
       color: danger ? c.dangerBg : c.panel,
       borderRadius: BorderRadius.circular(Radii.input),
-      border: Border.all(color: danger ? c.dangerBorder : c.border),
+      border: Border.all(color: danger ? c.danger : c.border),
     ),
     child: Text(
       msg,
@@ -602,9 +602,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
     padding: const EdgeInsets.only(top: Insets.md),
     child: PrimaryButton(
       label: label,
-      size: 38,
-      fontSize: 13,
-      bold: true,
+      height: 38,
       onTap: onTap,
     ),
   );
@@ -615,7 +613,7 @@ class _DesktopOnboardingState extends State<DesktopOnboarding> {
       label: label,
       size: 34,
       fontSize: 12.5,
-      style: GhostStyle.soft,
+      style: GhostStyle.ghost,
       onTap: onTap,
     ),
   );

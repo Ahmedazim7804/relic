@@ -22,7 +22,6 @@ import 'data/pairing_link.dart';
 import 'data/query_encoder.dart';
 import 'data/repo.dart';
 import 'data/save_prefs.dart';
-import 'data/secure_key_store.dart';
 import 'data/sync_plan.dart';
 import 'data/wifi_watch.dart';
 import 'data/worker_repo.dart';
@@ -313,10 +312,8 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
   /// How many devices are on this account, null while unknown. Feeds the
   /// second-vault notice, which stays quiet until a real number lands.
   final ValueNotifier<int?> _deviceCount = ValueNotifier(null);
-  bool _emailBannerDismissed = false; // verify-to-sync banner, session-only
   bool _syncWeekDismissed = false; // free-week countdown banner, session-only
   bool _syncPickBusy = false; // "Sync this phone instead" in flight
-  final SecureKeyStore _keyStore = SecureKeyStore.forPlatform();
   // The bottom sheet must open from a context *below* MaterialApp's Navigator;
   // this key gives us one (the State's own context is above it).
   final _navKey = GlobalKey<NavigatorState>();

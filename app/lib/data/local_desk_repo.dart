@@ -23,7 +23,6 @@ import 'blob_upload.dart';
 import 'net.dart';
 import 'bundle.dart';
 import 'package:relic_crypto/relic_crypto.dart';
-import 'recovery.dart';
 import 'file_types.dart';
 import 'heuristic_tags.dart';
 import 'hotkeys.dart';
@@ -2739,17 +2738,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     }
     _refreshWindow();
     notifyListeners();
-  }
-
-  /// Drop the demo samples (raw local delete, no tombstone/push) so "Try the
-  /// demo" content never follows the user into a real account. Called on connect.
-  void _purgeDemoSeed() {
-    if (_demoUids.isEmpty) return;
-    for (final uid in _demoUids) {
-      _db?.delete(uid);
-    }
-    _demoUids.clear();
-    _refreshWindow();
   }
 
   // --- capture ---

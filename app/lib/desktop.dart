@@ -9,7 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:hotkey_manager/hotkey_manager.dart';
 import 'package:local_notifier/local_notifier.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:screen_retriever/screen_retriever.dart';
 import 'package:super_clipboard/super_clipboard.dart';
 import 'package:tray_manager/tray_manager.dart';
@@ -59,7 +58,6 @@ import 'widgets/result_row.dart' show MiniResultRow;
 /// Your deployed Worker, pre-filled into the connect form. The device token is
 /// intentionally NOT committed (it's a credential) — paste it into the connect
 /// field, or set it here locally for a one-field connect.
-const _workerUrl = kWorkerBaseUrl;
 
 /// The real product: tray-resident, clipboard-capturing, hotkey-summoned.
 ///
@@ -2077,7 +2075,6 @@ class _RealAppState extends State<RealApp>
         widget.repo.syncPaused,
       ]),
       builder: (context, _) {
-        final unverified = widget.repo.emailUnverified.value;
         final banners = <Widget>[];
         if (widget.repo.sessionRevoked.value) {
           banners.add(_signedOutBanner());

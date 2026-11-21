@@ -4,7 +4,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:relic_crypto/relic_crypto.dart';
 import 'package:relic_app/data/mock_relay.dart';
 import 'package:relic_app/data/pairing.dart';
-import 'package:relic_app/services/onboarding_service.dart';
 
 String _hex(Uint8List b) =>
     b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
@@ -154,28 +153,6 @@ void main() {
     expect(kpB['mk_fp'], kp['mk_fp']);
     // The extra field does not disturb the passphrase unwrap.
     expect(await RelicCrypto.unwrapMasterKey(kp, 'p1'), generated);
-  });
-
-  // --- 9. verifyPairedMk decision logic --------------------------------------
-
-  test('decidePairedMk branch order', () {
-    // A present fp is definitive, even if a trial-open would disagree.
-    expect(OnboardingService.decidePairedMk(fpMatch: true), isTrue);
-    expect(
-        OnboardingService.decidePairedMk(
-            fpMatch: false, envelopePresent: true, envelopeOpens: true),
-        isFalse);
-    // No fp → the trial-open decides.
-    expect(
-        OnboardingService.decidePairedMk(
-            envelopePresent: true, envelopeOpens: true),
-        isTrue);
-    expect(
-        OnboardingService.decidePairedMk(
-            envelopePresent: true, envelopeOpens: false),
-        isFalse);
-    // Legacy keyparams (no fp) AND an empty vault → accept.
-    expect(OnboardingService.decidePairedMk(), isTrue);
   });
 
   test('fingerprint compare + trial-open feed the decision', () async {

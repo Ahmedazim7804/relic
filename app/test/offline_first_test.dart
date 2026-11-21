@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hashlib/hashlib.dart' show sha256sum;
 import 'package:relic_crypto/relic_crypto.dart';
 import 'package:relic_app/data/net.dart';
 import 'package:relic_app/data/worker_repo.dart';
@@ -23,6 +24,10 @@ import 'package:relic_app/widgets/chrome.dart' show Scope;
 // flutter_test answers every HttpClient with 400, which the outbox treats as a
 // PERMANENT rejection and drops.
 class _RealNetwork extends HttpOverrides {}
+
+/// The owner stamp WorkerRepo writes into its cache: a hash of the server + token.
+String _acct(String base, String token) =>
+    sha256sum('$base\n$token', utf8).substring(0, 32);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -114,7 +119,7 @@ void main() {
 
     test('loadLocal paints the vault while the server never answers', () async {
       File('${tmp.path}/relic_cache.json').writeAsStringSync(jsonEncode({
-        'account': 'test-user',
+        'account': _acct(stalledUrl, ''),
         'cursor': 500,
         'items': [
           await envFor('a', 'alpha'),
@@ -152,7 +157,7 @@ void main() {
     test('a search during the deferred index build answers now, upgrades later',
         () async {
       File('${tmp.path}/relic_cache.json').writeAsStringSync(jsonEncode({
-        'account': 'test-user',
+        'account': _acct(stalledUrl, ''),
         'cursor': 1,
         'items': [
           await envFor('a', 'kubernetes deployment notes'),

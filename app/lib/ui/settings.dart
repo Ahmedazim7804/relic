@@ -28,11 +28,9 @@ import '../data/hotkeys.dart';
 import '../platform/input_injector.dart';
 import '../platform/running_apps.dart';
 import '../platform/shell.dart';
-import '../platform/store_safe.dart';
 import '../platform/tray_support.dart';
 import '../data/sift.dart' show SiftSidecar;
 import '../data/local_desk_repo.dart';
-import '../data/repo.dart';
 import '../models/relic.dart' show relativeAge, formatCaptureDate;
 import '../data/selfhost_link.dart';
 import '../onboarding/add_device.dart';
@@ -599,7 +597,6 @@ class _SettingsViewState extends State<SettingsView>
 
   Widget _syncPane(RelicColors c) {
     final connected = widget.repo.syncEnabled;
-    final acct = widget.repo.account;
     final selfHost = widget.repo.isSelfHost;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

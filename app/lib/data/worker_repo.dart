@@ -131,14 +131,10 @@ class WorkerRepo implements RelicRepo {
   // In supabase mode `token` is a short-lived access token refreshed from
   // _refreshToken; identity = the stable Supabase user id (not the rotating
   // token). The vault passphrase is never sent to Supabase.
-  bool _supabaseMode = false;
   String? _refreshToken;
-  int _accessExpiry = 0; // epoch seconds
-  Future<void>? _refreshInFlight; // the token refresh others must wait on
   String? supabaseUserId;
   String? accountEmail;
   String? get refreshToken => _refreshToken;
-  bool get isSupabase => _supabaseMode;
 
   /// The signed-in account email, used by the delete-account confirm field.
   /// Mirrors LocalDeskRepo.supabaseUserEmail so both hosts read the same getter.
@@ -1000,8 +996,6 @@ class WorkerRepo implements RelicRepo {
   bool get multiCombine => false; // power features are desktop-only
   @override
   bool get snippets => false;
-  @override
-  bool get reminders => false;
 
   @override
   // The local labeler is desktop-only, so nothing here is ever provisional.
@@ -1012,12 +1006,6 @@ class WorkerRepo implements RelicRepo {
   /// everywhere the local pipeline doesn't run.
   @override
   Set<String> get analyzingUids => const {};
-  @override
-  int? addReminder(String uid, int remindAtMs, {String? note}) => null;
-  @override
-  List<Reminder> remindersFor(String uid) => const [];
-  @override
-  void clearReminder(int id) {}
   @override
   bool get syncEnabled => true; // mobile: a live repo means connected
   // Mobile connects one account per install; the desktop switch-and-hold-back

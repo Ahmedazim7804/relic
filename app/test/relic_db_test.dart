@@ -1670,57 +1670,6 @@ void main() {
     });
   });
 
-  group('clip reminders (local-only)', () {
-    test('addReminder → dueReminders boundary, markFired, clear', () {
-      final db = RelicDb.memory();
-      addTearDown(db.dispose);
-      db.upsert(_mk('a', content: 'note a'));
-
-      // remind_at is epoch MILLISECONDS.
-      final id = db.addReminder('a', 1000, note: 'ping');
-      expect(id, greaterThan(0));
-
-      // Not yet due (now < remind_at).
-      expect(db.dueReminders(999), isEmpty);
-      // Due at the exact boundary (remind_at <= now).
-      final due = db.dueReminders(1000);
-      expect(due.map((r) => r.relicUid), ['a']);
-      expect(due.single.note, 'ping');
-
-      // remindersFor lists pending, then markFired removes it from both.
-      expect(db.remindersFor('a').map((r) => r.id), [id]);
-      db.markFired(id);
-      expect(db.dueReminders(5000), isEmpty,
-          reason: 'a fired reminder never comes due again');
-      expect(db.remindersFor('a'), isEmpty,
-          reason: 'fired reminders are not pending');
-    });
-
-    test('dueReminders is oldest-first; clearReminder deletes', () {
-      final db = RelicDb.memory();
-      addTearDown(db.dispose);
-      db.upsert(_mk('a', content: 'a'));
-      final later = db.addReminder('a', 3000);
-      final sooner = db.addReminder('a', 2000);
-
-      expect(db.dueReminders(5000).map((r) => r.id), [sooner, later],
-          reason: 'ordered by remind_at ascending');
-
-      db.clearReminder(sooner);
-      expect(db.dueReminders(5000).map((r) => r.id), [later]);
-      expect(db.remindersFor('a').map((r) => r.id), [later]);
-    });
-
-    test('reminders are off the sync wire (no pending_ops)', () {
-      final db = RelicDb.memory();
-      addTearDown(db.dispose);
-      db.upsert(_mk('a', content: 'a'));
-      db.addReminder('a', 1000);
-      // Scheduling a reminder must not queue any push/delete op.
-      expect(db.pendingCount(), 0);
-    });
-  });
-
   test('snippet tag backs the picker facet (tagFrequencies.user)', () {
     final db = RelicDb.memory();
     addTearDown(db.dispose);
