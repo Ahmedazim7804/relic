@@ -98,9 +98,6 @@ cd app && flutter pub get && flutter build windows --release && cd ..
 
 # CLI
 cargo build --release -p relic-cli
-
-# on-device AI sidecar (optional; downloads ~750 MB of models on first run)
-cargo build --release -p relic-sift
 ```
 
 No build step needs any credential, token, dart-define, or environment
@@ -122,7 +119,7 @@ Read it before doing anything non-trivial with the vault.
 
 `relic` is a thin shim over the app's local database and blob cache. Reads are
 plain SQL over decrypted local content. Writes mirror the app's own upsert path
-and queue for sync; the running app handles uploads and ML enrichment.
+and queue for sync; the running app handles uploads.
 
 Use `--json` (or `--ndjson` for streams) for anything you parse, and `-q` for
 bare uids in pipelines. Exit codes: `0` ok, `2` usage, `3` app not available,

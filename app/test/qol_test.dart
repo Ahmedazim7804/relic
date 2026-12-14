@@ -109,7 +109,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
 
     repo.captureText('import round trip alpha');
     repo.captureText('import round trip beta');
@@ -151,7 +150,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
 
     final dir = Directory.systemTemp.createTempSync('relic-import-bad');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -179,7 +177,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
 
     final a = Uint8List.fromList(List.filled(64, 1));
     final b = Uint8List.fromList(List.filled(32, 2));

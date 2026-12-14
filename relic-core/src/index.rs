@@ -83,11 +83,8 @@ impl LocalIndex {
             version = SCHEMA_VERSION;
         }
         if version == 1 {
-            // v1 → v2: add the embedding-vector table for hybrid search.
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS vectors (uid TEXT PRIMARY KEY, model TEXT NOT NULL, vec BLOB NOT NULL);
-                 PRAGMA user_version = 2;",
-            )?;
+            // v1 → v2 added a search-vector table that no longer exists.
+            conn.execute_batch("PRAGMA user_version = 2;")?;
             version = 2;
         }
         if version == 2 {
@@ -164,7 +161,6 @@ impl LocalIndex {
     }
 
     pub fn delete(&self, uid: &str) -> Result<bool, IndexError> {
-        self.conn.execute("DELETE FROM vectors WHERE uid = ?1", params![uid])?;
         Ok(self.conn.execute("DELETE FROM relics WHERE uid = ?1", params![uid])? > 0)
     }
 
@@ -275,93 +271,6 @@ impl LocalIndex {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params_vec), row_to_relic)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// Store (or replace) a relic's embedding vector. Caller L2-normalizes so
-    /// cosine reduces to a dot product. Only saved relics get one.
-    pub fn upsert_vector(&self, uid: &str, model: &str, vec: &[f32]) -> Result<(), IndexError> {
-        let mut bytes = Vec::with_capacity(vec.len() * 4);
-        for f in vec {
-            bytes.extend_from_slice(&f.to_le_bytes());
-        }
-        self.conn.execute(
-            "INSERT INTO vectors (uid, model, vec) VALUES (?1, ?2, ?3)
-             ON CONFLICT(uid) DO UPDATE SET model = excluded.model, vec = excluded.vec",
-            params![uid, model, bytes],
-        )?;
-        Ok(())
-    }
-
-    /// Cosine-rank stored vectors against `query` (both L2-normalized, so this
-    /// is a dot product). Brute force — only saved relics have vectors, a few
-    /// thousand at most, so it's sub-millisecond. Returns `(uid, score)` desc.
-    pub fn vector_search(&self, query: &[f32], limit: usize) -> Result<Vec<(String, f32)>, IndexError> {
-        let mut stmt = self.conn.prepare("SELECT uid, vec FROM vectors")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
-        let mut scored: Vec<(String, f32)> = Vec::new();
-        for row in rows {
-            let (uid, blob) = row?;
-            if blob.len() != query.len() * 4 {
-                continue; // dim/model mismatch — skip until re-embedded
-            }
-            let dot: f32 = blob
-                .chunks_exact(4)
-                .zip(query)
-                .map(|(c, q)| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) * q)
-                .sum();
-            scored.push((uid, dot));
-        }
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(limit);
-        Ok(scored)
-    }
-
-    /// Hybrid search: fuse the FTS (bm25) and vector (cosine) candidate rankings
-    /// with Reciprocal Rank Fusion (k=60), then return relics in fused order.
-    /// `q` drives the keyword half and the filters; `query_vec` the semantic
-    /// half. RRF works on ranks, not scores, so the incompatible bm25/cosine
-    /// scales never need normalizing. Only saved relics carry vectors, so the
-    /// semantic half is inherently vault-scoped.
-    pub fn hybrid_search(
-        &self,
-        q: &Query,
-        query_vec: &[f32],
-        limit: usize,
-    ) -> Result<Vec<Relic>, IndexError> {
-        const POOL: usize = 80;
-        const K: f32 = 60.0;
-
-        let keyword: Vec<String> = match q.text {
-            Some(_) => self.search(&Query { limit: POOL, ..q.clone() })?.into_iter().map(|r| r.uid).collect(),
-            None => Vec::new(),
-        };
-        let semantic: Vec<String> =
-            self.vector_search(query_vec, POOL)?.into_iter().map(|(u, _)| u).collect();
-
-        // RRF: score(d) = Σ 1/(k + rank), rank 1-based, over both lists.
-        let mut score: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
-        for list in [&keyword, &semantic] {
-            for (rank, uid) in list.iter().enumerate() {
-                *score.entry(uid.clone()).or_insert(0.0) += 1.0 / (K + (rank as f32) + 1.0);
-            }
-        }
-        let mut order: Vec<(String, f32)> = score.into_iter().collect();
-        order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut out = Vec::with_capacity(limit);
-        for (uid, _) in order {
-            if out.len() >= limit {
-                break;
-            }
-            // Apply non-text filters to the semantic hits (which never went
-            // through the FTS WHERE clause).
-            if let Some(r) = self.get(&uid)? {
-                if relic_matches(&r, q) {
-                    out.push(r);
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// The recent stream (unpromoted), newest first.
@@ -482,16 +391,6 @@ fn row_to_relic(row: &Row) -> rusqlite::Result<Relic> {
     })
 }
 
-/// Non-text `Query` filters, applied to semantic hits that bypassed the FTS
-/// WHERE clause (the keyword half already enforced them).
-fn relic_matches(r: &Relic, q: &Query) -> bool {
-    q.promoted.map_or(true, |p| r.promoted == p)
-        && q.kind.map_or(true, |k| k.as_str() == r.kind.as_str())
-        && q.collection.as_ref().map_or(true, |c| r.collection.as_deref() == Some(c.as_str()))
-        && q.after.map_or(true, |a| r.created_at >= a)
-        && q.before.map_or(true, |b| r.created_at <= b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,37 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn vector_search_ranks_by_cosine() {
-        let idx = LocalIndex::open_in_memory().unwrap();
-        idx.upsert_vector("a", "bge", &[1.0, 0.0]).unwrap();
-        idx.upsert_vector("b", "bge", &[0.0, 1.0]).unwrap();
-        idx.upsert_vector("c", "bge", &[0.7071, 0.7071]).unwrap();
-        let res = idx.vector_search(&[1.0, 0.0], 3).unwrap();
-        let order: Vec<&str> = res.iter().map(|(u, _)| u.as_str()).collect();
-        assert_eq!(order, vec!["a", "c", "b"], "cosine order wrong");
-    }
-
-    #[test]
-    fn hybrid_surfaces_semantic_match_fts_misses() {
-        let idx = LocalIndex::open_in_memory().unwrap();
-        let mut kw = relic("kw", Kind::String, Some("deploy the kubernetes cluster today"), 100);
-        kw.promoted = true;
-        let mut sem = relic("sem", Kind::String, Some("ship the container orchestration rollout"), 200);
-        sem.promoted = true;
-        idx.upsert(&kw).unwrap();
-        idx.upsert(&sem).unwrap();
-        // Query vector aligns with the semantic item, which shares no keyword.
-        idx.upsert_vector("kw", "bge", &[1.0, 0.0]).unwrap();
-        idx.upsert_vector("sem", "bge", &[0.0, 1.0]).unwrap();
-
-        let q = Query { text: Some("kubernetes".into()), promoted: Some(true), ..Query::new() };
-        let res = idx.hybrid_search(&q, &[0.0, 1.0], 10).unwrap();
-        let uids: Vec<&str> = res.iter().map(|r| r.uid.as_str()).collect();
-        assert!(uids.contains(&"kw"), "keyword hit missing: {uids:?}");
-        assert!(uids.contains(&"sem"), "semantic-only hit missing (FTS alone misses it): {uids:?}");
-    }
-
-    #[test]
     fn user_tags_outrank_machine_tags() {
         let idx = LocalIndex::open_in_memory().unwrap();
         // "alpha" is a MACHINE tag on one relic, a USER tag on the other.
@@ -617,7 +485,7 @@ mod tests {
 
     #[test]
     fn migration_v1_upgrades_to_current() {
-        // A pre-existing v1 database (real relics table, no vectors, no
+        // A pre-existing v1 database (real relics table, no
         // attachments column) must upgrade cumulatively (v1 -> v2 -> v3) on open.
         let path = std::env::temp_dir().join(format!("relic-mig-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -634,9 +502,6 @@ mod tests {
             .unwrap();
         }
         let idx = LocalIndex::open(&path).unwrap(); // triggers v1 -> v2 -> v3
-        // v2 gave us the vectors table:
-        idx.upsert_vector("u", "bge", &[1.0, 0.0]).unwrap();
-        assert_eq!(idx.vector_search(&[1.0, 0.0], 1).unwrap().len(), 1);
         // v3 gave the relics table an attachments column that round-trips:
         let mut r = relic("u", Kind::File, None, 100);
         r.attachments = vec![crate::relic::Attachment {
@@ -651,17 +516,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn delete_removes_vector() {
-        let idx = LocalIndex::open_in_memory().unwrap();
-        let mut r = relic("x", Kind::String, Some("hello"), 1);
-        r.promoted = true;
-        idx.upsert(&r).unwrap();
-        idx.upsert_vector("x", "bge", &[1.0, 0.0]).unwrap();
-        assert_eq!(idx.vector_search(&[1.0, 0.0], 5).unwrap().len(), 1);
-        idx.delete("x").unwrap();
-        assert!(idx.vector_search(&[1.0, 0.0], 5).unwrap().is_empty(), "vector not cleaned up");
-    }
 
     /// Mirrors the corpus in scripts/test_schema.py.
     fn seeded() -> LocalIndex {
@@ -741,8 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn sift_tags_and_hyphenated_user_tags_search() {
-        // sift's extended tag vocabulary is single-word so `tags:<tag>` works
+    fn extended_tags_and_hyphenated_user_tags_search() {
+        // The extended tag vocabulary is single-word so `tags:<tag>` works
         // unquoted; hyphenated user tags are one FTS token (tokenchars '-_.')
         // but FTS5 column syntax requires quoting them.
         let idx = LocalIndex::open_in_memory().unwrap();

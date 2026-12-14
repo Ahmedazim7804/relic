@@ -49,7 +49,7 @@ Forgot to sign off? `git commit --amend -s` for the last commit, or
 
 ## Licensing
 
-- The app, the AI sidecar, the server, the CLI, and the core are
+- The app, the server, the CLI, and the core are
   **AGPL-3.0**. Contributions to them are accepted under AGPL-3.0.
 - The `crypto/` package is **Apache-2.0**, deliberately, so it stays easy to
   read, reuse, and reimplement. Contributions to `crypto/` are accepted under

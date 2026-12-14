@@ -131,7 +131,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false); // hermetic: no sift sidecar
     // No poll timer and no socket: only the code under test moves the queue.
     repo.debugBindSync(url, mk);
     return repo;

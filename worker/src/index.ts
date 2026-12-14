@@ -23,7 +23,6 @@ import { clientIp, rateLimit, withRateLimitHeaders } from "./ratelimit";
 import { deleteAccount, revokeSupabaseSessions } from "./account";
 import { sendDownloadLink } from "./download_link";
 import { sweepAbandonedMpus, sweepOrphanBlobs, sweepTombstones } from "./sweep";
-import { claimAi, listAi, putAi, releaseAi } from "./ai";
 import { pokeSync, SyncSocket } from "./notify";
 import { forgetSyncPlan, isSyncPaused, pickSyncDevice, readSyncPlan, syncPausedResponse } from "./syncplan";
 
@@ -106,10 +105,6 @@ function touchDevice(env: Env, ctx: ExecutionContext | undefined, auth: Auth, re
 const isSyncWrite = (method: string, path: string): boolean =>
   (method === "PUT" && /^\/relic\/[A-Za-z0-9-]+$/.test(path)) ||
   (method === "PUT" && path === "/keyparams") ||
-  // Publishing a generated title is a sync write like any other. Claiming and
-  // releasing are not: they move no data, and letting an unverified account
-  // hold leases it can never publish against would park work indefinitely.
-  (method === "PUT" && /^\/ai\/[^/]+$/.test(path)) ||
   (method === "POST" && path === "/blob") ||
   (method === "POST" && /^\/blob\/mpu(\/.*)?$/.test(path)); // create + complete
 
@@ -118,8 +113,7 @@ const isSyncWrite = (method: string, path: string): boolean =>
 // long-lived upgrade is not a request-rate problem.
 const isDataPlane = (path: string): boolean =>
   path === "/relics" || path === "/tombstones" || path === "/waiting" ||
-  path === "/keyparams" || path === "/ai" || path.startsWith("/relic/") || path.startsWith("/blob") ||
-  path.startsWith("/ai/");
+  path === "/keyparams" ||  path.startsWith("/relic/") || path.startsWith("/blob");
 
 function syncWriteGate(env: Env, auth: Auth, method: string, path: string): Response | null {
   if (env.VERIFY_GATE !== "on") return null;
@@ -166,9 +160,6 @@ export async function deleteRelic(env: Env, acct: string, uid: string, meta: Del
   if (meta?.blob_key) await env.STORE.delete(blobR2Key(acct, meta.blob_key));
   const stmts = [
     env.DB.prepare("DELETE FROM relic_meta WHERE account_id = ?1 AND uid = ?2").bind(acct, uid),
-    // The AI record dies with its relic. Leaving it would strand a row no relic
-    // can ever claim, and would resurrect a title if the uid were ever reused.
-    env.DB.prepare("DELETE FROM ai_meta WHERE account_id = ?1 AND uid = ?2").bind(acct, uid),
     env.DB.prepare(
       "INSERT OR REPLACE INTO tombstones (account_id, uid, deleted_at) VALUES (?1, ?2, ?3)",
     ).bind(acct, uid, deletedAt),
@@ -562,14 +553,6 @@ async function route(req: Request, env: Env, ctx?: ExecutionContext): Promise<Re
     }
     if (path === "/relics" && req.method === "GET") return listRelics(url, env, auth);
 
-    // --- AI records (generated title + tags) + the work lease. See ai.ts. ---
-    if (path === "/ai" && req.method === "GET") return listAi(url, env, auth);
-    if (path === "/ai/claim" && req.method === "POST") return claimAi(req, env, auth);
-    if (path === "/ai/release" && req.method === "POST") return releaseAi(req, env, auth);
-    const aiMatch = /^\/ai\/([^/]+)$/.exec(path);
-    if (aiMatch && req.method === "PUT") {
-      return putAi(req, env, auth, aiMatch[1], ctx);
-    }
 
     if (path === "/tombstones" && req.method === "GET") {
       const since = Number(url.searchParams.get("since") ?? 0);

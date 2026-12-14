@@ -1,10 +1,8 @@
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:sqlite3/sqlite3.dart';
 
-import '../models/copy_context.dart';
 import '../models/relic.dart';
 import '../models/rich_body.dart';
 import '../widgets/chrome.dart';
@@ -166,77 +164,11 @@ class RelicDb {
         uid UNINDEXED, body, tokenize = 'trigram'
       );
     ''');
-    // Document embeddings for semantic / hybrid search (f32 blob per chunk;
-    // chunk 0 is the whole-doc vector, further rows cover long documents).
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS vectors (
-        uid TEXT NOT NULL, chunk INTEGER NOT NULL DEFAULT 0,
-        dim INTEGER NOT NULL, vec BLOB NOT NULL,
-        PRIMARY KEY (uid, chunk)
-      );
-    ''');
-    // AI records: the generated title + tags for a relic, as produced by
-    // whichever device ran the models. Synced, but NOT through the relic
-    // envelope — see worker/src/ai.ts. A relic push is rejected unless it
-    // advances updated_at, so folding AI output into it would make every
-    // background tagging pass look like a user edit and reorder the vault.
-    //
-    // A table of its own rather than columns on `relics`, because an AI record
-    // and its relic arrive on independent cursors and either order is normal.
-    // Keyed by uid with no foreign key, so a record that lands first simply
-    // waits for its relic instead of being dropped on the floor.
-    //
-    // `pushed` IS the outbound queue: 0 means this device generated the record
-    // and still owes it to the server.
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS ai_records (
-        uid      TEXT PRIMARY KEY,
-        ai_at    INTEGER NOT NULL,
-        ai_level INTEGER NOT NULL,
-        ai_by    TEXT,
-        title    TEXT,
-        tags     TEXT,
-        ai_text  TEXT,
-        att_text TEXT,
-        pushed   INTEGER NOT NULL DEFAULT 0
-      );
-    ''');
-    // The text columns arrived after the table did, and `vec` (the record's
-    // search vectors as JSON, see AiVectors.toJson) after those. No
-    // user_version bump: an added nullable column needs no backfill, and the
-    // check is cheap enough to run on every open.
-    final aiCols = db
-        .select('PRAGMA table_info(ai_records)')
-        .map((r) => r['name'] as String)
-        .toSet();
-    for (final c in ['ai_text', 'att_text', 'vec']) {
-      if (!aiCols.contains(c)) {
-        db.execute('ALTER TABLE ai_records ADD COLUMN $c TEXT');
-      }
+    // Tables of the removed on-device AI. All derived data; dropped so deleted
+    // items cannot leave their text behind in them.
+    for (final t in ['vectors', 'ai_records', 'tag_vocab', 'copy_context']) {
+      db.execute('DROP TABLE IF EXISTS $t');
     }
-    db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_ai_unpushed ON ai_records(pushed) WHERE pushed = 0;',
-    );
-    // The open-vocabulary tag vocabulary (see relic-sift/src/tag_vocab.rs).
-    // ONE ROW PER DISTINCT EMITTED STRING, aliases included — `canonical` is
-    // the representative its group snapped onto, and equals `tag` for a
-    // representative. Storing aliases is not optional: the periodic reconcile
-    // re-derives the whole grouping in frequency order and is a silent no-op
-    // if it only ever sees representatives.
-    //
-    // Local-only and fully rebuildable from relics.tags, so it never syncs.
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS tag_vocab (
-        tag       TEXT PRIMARY KEY,
-        canonical TEXT NOT NULL,
-        count     INTEGER NOT NULL DEFAULT 0,
-        dim       INTEGER NOT NULL DEFAULT 0,
-        vec       BLOB
-      );
-    ''');
-    db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_tag_vocab_canonical ON tag_vocab(canonical)',
-    );
     db.execute('''
       CREATE TABLE IF NOT EXISTS pending_ops (
         uid TEXT NOT NULL,
@@ -272,22 +204,6 @@ class RelicDb {
         key TEXT NOT NULL,
         count REAL NOT NULL, last_at INTEGER NOT NULL,
         PRIMARY KEY (app, kind, key)
-      );
-    ''');
-    // Where a copy came from: the window title, the page link and the words
-    // around the selection, read at copy time (platform/copy_context.dart).
-    // DEVICE-ONLY by design: it can hold text the user never copied (other
-    // people's messages, other values on the page), so no wire column list,
-    // pending op, export or backup ever reads this table. It only feeds this
-    // device's labeler and search vectors, and dies with its relic.
-    db.execute('''
-      CREATE TABLE IF NOT EXISTS copy_context (
-        uid TEXT PRIMARY KEY,
-        title TEXT,
-        url TEXT,
-        before_text TEXT NOT NULL DEFAULT '',
-        after_text TEXT NOT NULL DEFAULT '',
-        captured_at INTEGER NOT NULL
       );
     ''');
     // (The old raw-SQL trigram backfill lived here; the uv<7 migration's
@@ -552,33 +468,12 @@ class RelicDb {
       }
     }
     if (uv < 7) {
-      // Search-quality overhaul: (a) split the FTS body into literal `body` +
+      // Search-quality overhaul: split the FTS body into literal `body` +
       // injected `aux` (synonyms/type words/domain nouns) so bm25 can weight
       // literal content above injected vocabulary — _reindexAll recreates the
-      // virtual tables with the new shape; (b) key `vectors` by (uid, chunk)
-      // so long documents can store one embedding per chunk. Existing vectors
-      // migrate as chunk 0.
+      // virtual tables with the new shape;
       db.execute('BEGIN');
       try {
-        final vcols = db
-            .select('PRAGMA table_info(vectors)')
-            .map((r) => r['name'] as String)
-            .toSet();
-        if (!vcols.contains('chunk')) {
-          db.execute('ALTER TABLE vectors RENAME TO vectors_old');
-          db.execute('''
-            CREATE TABLE vectors (
-              uid TEXT NOT NULL, chunk INTEGER NOT NULL DEFAULT 0,
-              dim INTEGER NOT NULL, vec BLOB NOT NULL,
-              PRIMARY KEY (uid, chunk)
-            );
-          ''');
-          db.execute(
-            'INSERT INTO vectors (uid, chunk, dim, vec) '
-            'SELECT uid, 0, dim, vec FROM vectors_old',
-          );
-          db.execute('DROP TABLE vectors_old');
-        }
         _reindexAll(db);
         db.execute('PRAGMA user_version = 7');
         db.execute('COMMIT');
@@ -817,7 +712,6 @@ class RelicDb {
             jsonEncode([...tags, 'secret']),
             row['uid'],
           ]);
-          db.execute('DELETE FROM copy_context WHERE uid = ?', [row['uid']]);
           db.execute(
             "INSERT INTO pending_ops (uid, op, queued_at) "
             "VALUES (?, 'push', strftime('%s','now')) "
@@ -1148,10 +1042,6 @@ class RelicDb {
       _db.execute('DELETE FROM relics WHERE uid = ?', [uid]);
       _db.execute('DELETE FROM relics_fts WHERE uid = ?', [uid]);
       _db.execute('DELETE FROM relics_tri WHERE uid = ?', [uid]);
-      _db.execute('DELETE FROM vectors WHERE uid = ?', [uid]);
-      // The AI record dies with its relic, exactly as it does on the server.
-      // Leaving it would let a re-created uid inherit a stranger's title.
-      _db.execute('DELETE FROM ai_records WHERE uid = ?', [uid]);
       _deletePersonalRowsInTxn(uid);
       _db.execute('COMMIT');
     } catch (e) {
@@ -1175,10 +1065,6 @@ class RelicDb {
       _db.execute('DELETE FROM relics WHERE uid = ?', [uid]);
       _db.execute('DELETE FROM relics_fts WHERE uid = ?', [uid]);
       _db.execute('DELETE FROM relics_tri WHERE uid = ?', [uid]);
-      _db.execute('DELETE FROM vectors WHERE uid = ?', [uid]);
-      // The AI record dies with its relic, exactly as it does on the server.
-      // Leaving it would let a re-created uid inherit a stranger's title.
-      _db.execute('DELETE FROM ai_records WHERE uid = ?', [uid]);
       _deletePersonalRowsInTxn(uid);
       _db.execute('COMMIT');
     } catch (e) {
@@ -1244,10 +1130,7 @@ class RelicDb {
       for (final sql in [
         'DELETE FROM relics_fts WHERE uid IN ($history)',
         'DELETE FROM relics_tri WHERE uid IN ($history)',
-        'DELETE FROM vectors WHERE uid IN ($history)',
-        'DELETE FROM ai_records WHERE uid IN ($history)',
         'DELETE FROM query_memory WHERE uid IN ($history)',
-        'DELETE FROM copy_context WHERE uid IN ($history)',
         "DELETE FROM context_memory WHERE kind = 'uid' AND key IN ($history)",
         'DELETE FROM relics WHERE promoted = 0 AND held_by IS NULL',
       ]) {
@@ -1546,34 +1429,6 @@ class RelicDb {
     }
   }
 
-  /// Store where [uid] was copied from (device-only; see the table's CREATE).
-  void setCopyContext(String uid, CopyContext c, int at) => _db.execute(
-        'INSERT INTO copy_context (uid, title, url, before_text, after_text, captured_at) '
-        'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET '
-        'title = excluded.title, url = excluded.url, before_text = excluded.before_text, '
-        'after_text = excluded.after_text, captured_at = excluded.captured_at',
-        [uid, c.title, c.url, c.before, c.after, at],
-      );
-
-  CopyContext? copyContextOf(String uid) {
-    final rows = _db.select(
-        'SELECT title, url, before_text, after_text FROM copy_context WHERE uid = ?', [uid]);
-    if (rows.isEmpty) return null;
-    final r = rows.first;
-    return CopyContext(
-      title: r['title'] as String?,
-      url: r['url'] as String?,
-      before: r['before_text'] as String? ?? '',
-      after: r['after_text'] as String? ?? '',
-    );
-  }
-
-  void deleteCopyContext(String uid) =>
-      _db.execute('DELETE FROM copy_context WHERE uid = ?', [uid]);
-
-  /// Drop every stored copy context (the setting was turned off).
-  void clearCopyContext() => _db.execute('DELETE FROM copy_context');
-
   /// Forget everything personalized ranking has learned on this device:
   /// both memory tables plus the usage-frecency columns.
   void clearPersonalMemory() {
@@ -1594,7 +1449,6 @@ class RelicDb {
   /// this item — they stay and age out via decay.
   void _deletePersonalRowsInTxn(String uid) {
     _db.execute('DELETE FROM query_memory WHERE uid = ?', [uid]);
-    _db.execute('DELETE FROM copy_context WHERE uid = ?', [uid]);
     _db.execute(
         "DELETE FROM context_memory WHERE kind = 'uid' AND key = ?", [uid]);
   }
@@ -1635,11 +1489,6 @@ class RelicDb {
   void clearAllPendingSync() {
     _db.execute('DELETE FROM pending_ops');
     _db.execute('DELETE FROM sync_rejections');
-    // Same reasoning for AI records still owed to the server: publishing work
-    // generated while bound to one account INTO another is exactly the leak the
-    // account-switch guard exists to prevent. The records stay for local
-    // display; they just stop being outbound.
-    _db.execute('UPDATE ai_records SET pushed = 1 WHERE pushed = 0');
   }
 
   // --- account-switch holdback (the `held_by` column) ---
@@ -1845,293 +1694,6 @@ class RelicDb {
       .map((r) => (uid: r['uid'] as String, blobKey: r['blob_key'] as String))
       .toList();
 
-  void setEnrichLevel(String uid, int level) => _db.execute(
-    'UPDATE relics SET enrich_level = ? WHERE uid = ?',
-    [level, uid],
-  );
-
-  int? enrichLevelOf(String uid) {
-    final rs = _db.select('SELECT enrich_level FROM relics WHERE uid = ?', [uid]);
-    return rs.isEmpty ? null : rs.first['enrich_level'] as int;
-  }
-
-  /// Raise [uid]'s enrich level to [level], never lower it.
-  ///
-  /// This is how a device stops redoing work a peer already did: adopting a
-  /// received AI record's level takes the item out of `needingEnrich` for good.
-  /// It must not be able to move BACKWARDS, or a record produced by a device on
-  /// an older model generation would re-queue the whole corpus on a newer one.
-  void raiseEnrichLevel(String uid, int level) => _db.execute(
-    'UPDATE relics SET enrich_level = ? WHERE uid = ? AND enrich_level < ?',
-    [level, uid, level],
-  );
-
-  // --- AI records (generated title + tags; see the ai_records DDL) ---
-
-  /// Whether an incoming AI record should replace [stored].
-  ///
-  /// A byte-for-byte mirror of `aiResultWins` in worker/src/ai.ts, and it has to
-  /// stay that way: if a device disagreed with the server about which result
-  /// wins, it would keep re-publishing a record the server keeps rejecting and
-  /// the two would never settle.
-  ///
-  ///   1. a higher enrich level always wins (a real model upgrade should apply)
-  ///   2. a device may amend its OWN record with its latest word — it is adding
-  ///      to its answer, not competing with it, and the halves of a record are
-  ///      produced by different passes that finish at different times. Its own
-  ///      OLDER word is still refused, so nothing moves backwards.
-  ///   3. at equal level the EARLIEST result wins, so a title the user is
-  ///      already looking at stops moving — this is what stops a device whose
-  ///      lease expired mid-job from overwriting the result that landed first
-  ///   4. exact ties break on device id, so every device picks the same winner
-  static bool aiResultWins(AiRecord incoming, AiRecord? stored) {
-    if (stored == null) return true;
-    if (incoming.level != stored.level) return incoming.level > stored.level;
-    if (incoming.by != null && incoming.by == stored.by) {
-      return incoming.at >= stored.at;
-    }
-    if (incoming.at != stored.at) return incoming.at < stored.at;
-    return (incoming.by ?? '').compareTo(stored.by ?? '￿') < 0;
-  }
-
-  AiRecord? aiRecord(String uid) {
-    final rs = _db.select('SELECT * FROM ai_records WHERE uid = ?', [uid]);
-    return rs.isEmpty ? null : _toAiRecord(rs.first);
-  }
-
-  static AiRecord _toAiRecord(Row r) => AiRecord(
-    uid: r['uid'] as String,
-    at: r['ai_at'] as int,
-    level: r['ai_level'] as int,
-    by: r['ai_by'] as String?,
-    title: r['title'] as String?,
-    tags: _jsonList(r['tags']),
-    text: r['ai_text'] as String?,
-    att: r['att_text'] as String?,
-    vec: _vecFromColumn(r['vec']),
-  );
-
-  /// The `vec` column back into [AiVectors]. Anything unreadable is null, so a
-  /// damaged column costs the item its vectors and nothing else.
-  static AiVectors? _vecFromColumn(Object? v) {
-    if (v is! String || v.isEmpty) return null;
-    try {
-      return AiVectors.fromJson(jsonDecode(v));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// Store [rec] if it beats what's already here, and return whether it landed.
-  ///
-  /// [needsPush] marks it as owed to the server (this device generated it); a
-  /// record that arrived FROM the server is already published, so it is stored
-  /// with pushed = 1 and never echoed back.
-  ///
-  /// The merge is field-wise, not wholesale: a winning record never clears a
-  /// field it does not carry. The two halves of a record are produced by
-  /// different passes at different times (the models caption an item; a
-  /// separate, model-free pass reads its attachments once their bytes are
-  /// local), so a record that replaced its predecessor outright would throw
-  /// away whichever half arrived first.
-  bool putAiRecord(AiRecord rec, {required bool needsPush}) {
-    final stored = aiRecord(rec.uid);
-    if (!aiResultWins(rec, stored)) return false;
-    final merged = stored == null
-        ? rec
-        : AiRecord(
-            uid: rec.uid,
-            at: rec.at,
-            level: rec.level,
-            by: rec.by,
-            title: rec.title ?? stored.title,
-            tags: rec.tags.isNotEmpty ? rec.tags : stored.tags,
-            text: rec.text ?? stored.text,
-            att: rec.att ?? stored.att,
-            // Vectors from a different model stay too: this device only
-            // reads vectors from its own model, and a peer that does read them
-            // would rather have the old ones than none.
-            vec: rec.vec ?? stored.vec,
-          );
-    _db.execute(
-      '''INSERT INTO ai_records
-           (uid, ai_at, ai_level, ai_by, title, tags, ai_text, att_text, vec,
-            pushed)
-         VALUES (?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(uid) DO UPDATE SET
-           ai_at=excluded.ai_at, ai_level=excluded.ai_level, ai_by=excluded.ai_by,
-           title=excluded.title, tags=excluded.tags, ai_text=excluded.ai_text,
-           att_text=excluded.att_text, vec=excluded.vec, pushed=excluded.pushed''',
-      [
-        merged.uid,
-        merged.at,
-        merged.level,
-        merged.by,
-        merged.title,
-        jsonEncode(merged.tags),
-        // Stored already trimmed to the wire budget: the full text is in the
-        // relic's own columns, and a second untrimmed copy of every document
-        // would grow the vault file for nothing.
-        aiTextForWire(merged.text),
-        merged.att == null ? null : (aiTextForWire(merged.att) ?? ''),
-        _vecToColumn(merged.vec),
-        needsPush ? 0 : 1,
-      ],
-    );
-    return true;
-  }
-
-  static String? _vecToColumn(AiVectors? vec) =>
-      vec == null || vec.chunks.isEmpty ? null : jsonEncode(vec.toJson());
-
-  /// Attach the search vectors this device computed for [uid] to the AI
-  /// record it holds for the item. Returns whether the record is now owed to
-  /// the server because of it.
-  ///
-  /// The ownership rule, chosen against `aiResultWins` above and its mirror
-  /// in worker/src/ai.ts:
-  ///
-  ///   * This device OWNS the record (`by` is this device): the vectors join
-  ///     it and, when [publish] is set, the record is re-queued. The server
-  ///     takes it as an amendment (same device, same or later `ai_at`), and
-  ///     the title and tags it carries are this device's own, so nothing is
-  ///     overwritten that another device wrote.
-  ///   * A PEER owns the record: the vectors are kept here only. The server
-  ///     stamps every push with the pushing device's id, so re-publishing a
-  ///     peer's record with our vectors would either lose the tie-break and
-  ///     be refused, or win it and move the record's ownership to a device
-  ///     that holds less of the answer (the peer's later attachment text would
-  ///     then be refused as stale). The peer publishes its own vectors when it
-  ///     embeds the item.
-  ///   * NO record exists: a vectors-only record is created, at the item's
-  ///     current enrich level and never above it, the same as attachment text.
-  ///     It wins its uid under earliest-wins, which is acceptable: the item
-  ///     is only in the vector queue once the models have run on it, so there
-  ///     is no title still to come that it could lock out.
-  ///
-  /// A record with no `by` is nobody's, so it is never re-pushed; a device
-  /// without an id of its own owns nothing either.
-  bool attachAiVectors(
-    String uid,
-    AiVectors vec, {
-    required String? deviceId,
-    required int now,
-    required bool publish,
-  }) {
-    if (vec.chunks.isEmpty) return false;
-    final stored = aiRecord(uid);
-    if (stored == null) {
-      // The relic may have been deleted while the embedding ran; a record for
-      // a uid that no longer exists would only wait for a relic that never
-      // comes.
-      final level = enrichLevelOf(uid);
-      if (level == null) return false;
-      putAiRecord(
-        AiRecord(uid: uid, at: now, level: level, by: deviceId, vec: vec),
-        needsPush: publish,
-      );
-      return publish;
-    }
-    final owner = deviceId != null && stored.by == deviceId;
-    final requeue = owner && publish;
-    // A plain column write rather than putAiRecord: a peer's record must keep
-    // its pushed = 1, and our own record must keep pushed = 0 if it is still
-    // waiting to go out for other reasons.
-    _db.execute(
-      '''UPDATE ai_records
-            SET vec = ?, pushed = CASE WHEN ? THEN 0 ELSE pushed END
-          WHERE uid = ?''',
-      [_vecToColumn(vec), requeue ? 1 : 0, uid],
-    );
-    return requeue;
-  }
-
-  /// Publish what this device has ALREADY generated, as AI records.
-  ///
-  /// Before AI records existed, enrichment was a purely local side effect: the
-  /// title and machine tags were written to the row and never left the machine.
-  /// So two devices that both enriched the same vault now hold two different
-  /// sets of titles, and neither knows about the other's. This is the one-time
-  /// reconciliation that makes them agree. It runs no models: it publishes
-  /// results that already exist.
-  ///
-  /// `ai_at` is the relic's OWN created_at, not the wall clock, and that choice
-  /// is what makes convergence deterministic. Both devices derive the same
-  /// timestamp for the same item, so the earliest-wins rule reduces to the
-  /// device-id tiebreak and both machines independently pick the same winner.
-  /// Using "now" instead would hand it to whichever device happened to run the
-  /// pass second, which is not a decision anyone made.
-  ///
-  /// Titles the USER typed get published too, since nothing recorded which was
-  /// which. That is harmless: a user title reached the peer through ordinary
-  /// relic sync already, so applying the record there is a no-op. The records
-  /// that actually do something are exactly the ones the peer is missing, which
-  /// are exactly the locally-generated ones.
-  ///
-  /// The same goes for extracted text, and there it matters more: the OCR of a
-  /// screenshot only ever existed on the machine that read it, so seeding it is
-  /// what makes an already-enriched vault searchable on the phone instead of
-  /// only from that one desk. Text relics are excluded — their content is the
-  /// relic body, which syncs on its own and must not get a second copy here.
-  ///
-  /// Returns how many were seeded. Only rows the ML pass actually reached, and
-  /// only ones with something worth sending.
-  int seedAiRecordsFromRelics({required int minLevel, String? by}) {
-    _db.execute(
-      '''INSERT INTO ai_records
-           (uid, ai_at, ai_level, ai_by, title, tags, ai_text, att_text, pushed)
-         SELECT r.uid, r.created_at, r.enrich_level, ?, r.title,
-                COALESCE(r.tags, '[]'),
-                CASE WHEN r.kind <> 'string' THEN substr(r.content, 1, ?) END,
-                substr(r.attachment_text, 1, ?), 0
-           FROM relics r
-          WHERE r.enrich_level >= ? AND r.held_by IS NULL
-            AND (COALESCE(TRIM(r.title), '') <> ''
-                 OR COALESCE(r.tags, '[]') NOT IN ('[]', '')
-                 OR (r.kind <> 'string' AND COALESCE(TRIM(r.content), '') <> '')
-                 OR COALESCE(TRIM(r.attachment_text), '') <> '')
-            AND NOT EXISTS (SELECT 1 FROM ai_records a WHERE a.uid = r.uid)''',
-      // Characters, not bytes: this only bounds what the local table holds, and
-      // the real budget is enforced in bytes on the way out.
-      [by, kAiTextBytes, kAiTextBytes, minLevel],
-    );
-    return _db.updatedRows;
-  }
-
-  /// Records this device generated and still owes the server, oldest first.
-  List<AiRecord> aiRecordsNeedingPush({int limit = 50}) => _db
-      .select(
-        'SELECT * FROM ai_records WHERE pushed = 0 ORDER BY ai_at ASC LIMIT ?',
-        [limit],
-      )
-      .map(_toAiRecord)
-      .toList();
-
-  int countAiRecordsNeedingPush() =>
-      _db.select('SELECT COUNT(*) AS n FROM ai_records WHERE pushed = 0').first['n']
-          as int;
-
-  /// Settle a record with the server. Also the right call when the server says
-  /// `stale`: a peer's result won, so we stop owing this one.
-  void markAiPushed(String uid) =>
-      _db.execute('UPDATE ai_records SET pushed = 1 WHERE uid = ?', [uid]);
-
-  /// Uids that have an AI record but whose relic has not adopted it yet.
-  ///
-  /// Covers the ordinary case where a record arrives before its relic does:
-  /// the two ride independent cursors, so either order happens, and the record
-  /// simply waits here until the relic shows up.
-  List<String> aiRecordsUnapplied({int limit = 200}) => _db
-      .select(
-        '''SELECT a.uid FROM ai_records a
-           JOIN relics r ON r.uid = a.uid
-           WHERE r.enrich_level < a.ai_level AND r.held_by IS NULL
-           ORDER BY a.ai_at ASC LIMIT ?''',
-        [limit],
-      )
-      .map((r) => r['uid'] as String)
-      .toList();
-
   /// Reset attachment-text extraction (after an attachment edit rebuilt the
   /// bundle) so the backlog pass / direct re-extract reads the new bytes —
   /// it only retries rows where attachment_text IS NULL.
@@ -2169,79 +1731,6 @@ class RelicDb {
       [norm.isEmpty ? null : jsonEncode(norm), uid],
     );
   }
-
-  /// Relics not yet enriched to [level], newest first. Covers the whole corpus
-  /// (stream + vault) so semantic search reaches everything.
-  List<Relic> needingEnrich(int level, int limit) => _db
-      .select(
-        'SELECT * FROM relics WHERE enrich_level < ? AND held_by IS NULL '
-        'ORDER BY created_at DESC LIMIT ?',
-        [level, limit],
-      )
-      .map(_toRelic)
-      .toList();
-
-  /// Photos this device has read at [from] or above but below [to], with the
-  /// blob each one points at. Drives the one-time re-read of photos read
-  /// before sift turned them upright.
-  List<({String uid, String blobKey})> photosReadBetween(int from, int to) => [
-    for (final row in _db.select(
-      "SELECT uid, blob_key FROM relics WHERE kind = 'photo' "
-      'AND enrich_level >= ? AND enrich_level < ? '
-      'AND blob_key IS NOT NULL AND held_by IS NULL',
-      [from, to],
-    ))
-      (uid: row['uid'] as String, blobKey: row['blob_key'] as String),
-  ];
-
-  /// Relics this device considers enriched but holds no embedding for.
-  ///
-  /// This is the hole the work-claim opened. Only one device runs the models on
-  /// a given item now, and every other device adopts its result and marks the
-  /// item done — which also means those devices never embed it, so the item is
-  /// missing from their semantic index and findable there by keyword only.
-  ///
-  /// The fix is not to sync the vectors: they are meaningless to a device on a
-  /// different embedding model, and useless to one that cannot embed a query at
-  /// all. It is to embed locally from the text that now travels. Embedding is
-  /// cheap and deterministic, so every device can afford to redo it and they
-  /// all land on the same answer — unlike captioning, which is neither.
-  ///
-  /// Items with no text are excluded rather than retried: there is nothing to
-  /// embed, so they would otherwise sit in this queue forever. Newest first.
-  List<Relic> needingVectors(int level, int limit) => _db
-      .select(
-        '''SELECT * FROM relics r
-            WHERE r.enrich_level >= ? AND r.held_by IS NULL
-              AND COALESCE(TRIM(r.content), '') <> ''
-              AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.uid = r.uid)
-            ORDER BY r.created_at DESC LIMIT ?''',
-        [level, limit],
-      )
-      .map(_toRelic)
-      .toList();
-
-  /// How many relics [needingVectors] would still return (all of them, not a
-  /// page): the "updating search" progress after an embedding model change.
-  int countNeedingVectors(int level) => (_db.select(
-        '''SELECT COUNT(*) AS n FROM relics r
-            WHERE r.enrich_level >= ? AND r.held_by IS NULL
-              AND COALESCE(TRIM(r.content), '') <> ''
-              AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.uid = r.uid)''',
-        [level],
-      ).first['n'] as num)
-          .toInt();
-
-  /// How many relics still sit below [level] — the settings "tagging N
-  /// items…" progress line. Full-table scan (enrich_level is unindexed);
-  /// fine at the enrich worker's 6 s cadence.
-  int countNeedingEnrich(int level) => (_db
-          .select(
-              'SELECT COUNT(*) AS n FROM relics '
-              'WHERE enrich_level < ? AND held_by IS NULL',
-              [level])
-          .first['n'] as num)
-      .toInt();
 
   /// Every tag present, with counts, split into auto (machine) and the user's
   /// own. Scans the JSON tag columns; cheap enough to run when a sheet opens.
@@ -2321,23 +1810,6 @@ class RelicDb {
       [text, uid],
     );
     _reindexFts(uid);
-  }
-
-  /// Store attachment text that came from another device, but only where this
-  /// one has none of its own. Returns whether it landed.
-  ///
-  /// Local extraction outranks a peer's copy for the same reason a local
-  /// content column does: it was read from the bytes this device holds. The
-  /// stored value may legitimately be the empty string ("ran, found nothing"),
-  /// which is an answer, so this checks for NULL rather than for emptiness.
-  bool applyAttachmentText(String uid, String text) {
-    final rs = _db.select(
-      'SELECT attachment_text FROM relics WHERE uid = ?',
-      [uid],
-    );
-    if (rs.isEmpty || rs.first['attachment_text'] != null) return false;
-    setAttachmentText(uid, text);
-    return true;
   }
 
   /// Uids of relics that have attachments but no extracted attachment text
@@ -3243,7 +2715,7 @@ class RelicDb {
   /// documents containing the literal type word otherwise collect. Calibrated
   /// 2026-07 on the live corpus ("relic link"): 1.0 left OCR'd screenshots of
   /// the app above the actual relic.space links, 1.5 was the tipping point
-  /// ML-free, 2.0 also holds against the semantic legs.
+  /// without the ML legs that existed then.
   static const double kTagIntentWeight = 2.0;
 
   /// Multiplicative fused-score factor for promoted (vault-kept) items.
@@ -3425,7 +2897,7 @@ class RelicDb {
 
   /// Subset of [uids] (preserving their order) whose `created_at` falls in the
   /// half-open `[after, before)` range. Returns the input untouched when both
-  /// bounds are null. Used to date-filter the in-memory semantic candidates.
+  /// bounds are null. Used to date-filter candidate lists.
   List<String> filterByDate(List<String> uids, int? after, int? before) {
     if ((after == null && before == null) || uids.isEmpty) return uids;
     final ph = List.filled(uids.length, '?').join(',');
@@ -3460,8 +2932,7 @@ class RelicDb {
   /// Fetch relics by uid, returned in the given uid order (for ranked results).
   ///
   /// This is where a ranked list becomes rows on screen, so it is also the
-  /// backstop for the holdback: the in-memory semantic legs rank from cached
-  /// embeddings that still cover held rows, and a held uid that reaches a
+  /// backstop for the holdback: a held uid that reaches a
   /// ranking simply materializes to nothing (the caller prunes the gap).
   List<Relic> byUids(List<String> uids) {
     if (uids.isEmpty) return const [];
@@ -3477,13 +2948,11 @@ class RelicDb {
     ];
   }
 
-  /// ML-free hybrid ranking: the portable core of the desktop hybrid search.
+  /// Hybrid ranking: the portable core of the desktop hybrid search.
   /// Fuses the lexical (bm25 FTS), trigram (substring/typo), and a mild recency
-  /// prior via weighted Reciprocal Rank Fusion — no on-device ML, so the mobile
-  /// lens (which has no sift sidecar) gets the same relevance ranking, synonym
-  /// expansion, and typo recall the desktop shows. The desktop repo layers the
-  /// semantic + tag-expansion legs on top of the same primitives when sift is
-  /// present. Returns the ranked uid list, or null when there's nothing to rank.
+  /// prior via weighted Reciprocal Rank Fusion, so the mobile
+  /// lens gets the same relevance ranking, synonym
+  /// expansion, and typo recall the desktop shows. Returns the ranked uid list, or null when there's nothing to rank.
   List<String>? lexicalHybridUids(
     String search,
     Scope scope, {
@@ -3496,11 +2965,6 @@ class RelicDb {
     // ephemeral and its terms-at-rest are hashed, so the counters can't live
     // in here); absent → behavior unchanged.
     Map<String, double> Function(List<String> union)? factorsFor,
-    // A ranked semantic candidate list the caller computed outside SQLite
-    // (the phone's cosine leg over vectors that arrived inside AI records).
-    // Fused at the desktop's weight for its own semantic leg. Already scope
-    // and date filtered by the caller. Absent or empty: ranking unchanged.
-    List<String>? sem,
     // More lexical matches than the pool: every other lexical match follows
     // the fused head, so ranking it never makes a match unreachable.
     bool broad = false,
@@ -3515,20 +2979,16 @@ class RelicDb {
         createdAfter: createdAfter, createdBefore: createdBefore);
     final tagIntent = tagIntentCandidates(s, scope, 50,
         createdAfter: createdAfter, createdBefore: createdBefore);
-    final semLeg = sem ?? const <String>[];
     final named = nameCandidates(s, scope, 50,
         createdAfter: createdAfter, createdBefore: createdBefore);
     final union =
-        <String>{...fts, ...tri, ...semLeg, ...tagIntent, ...named}.toList();
+        <String>{...fts, ...tri, ...tagIntent, ...named}.toList();
     final recency = byRecency(union);
     // Lexical leg carries double weight so an exact/concise match stays on top;
     // trigram adds recall; tag-intent puts items that ARE the named type above
     // items that merely say its word; recency is a light tiebreak; kept items
     // win near-ties via the score factor; often-touched / often-picked-for-
-    // these-terms items climb via the personal factors. Mirrors the desktop
-    // weights (minus the tag-expansion leg and the summon context, which only
-    // desktop has). The semantic leg is the caller's to supply: on a phone it
-    // comes from vectors a desktop sent inside AI records.
+    // these-terms items climb via the personal factors.
     var factors = rankFactors(union,
         query: s, now: now ?? DateTime.now().millisecondsSinceEpoch ~/ 1000);
     final extra = factorsFor?.call(union);
@@ -3547,8 +3007,8 @@ class RelicDb {
       name.forEach((u, f) => factors[u] = (factors[u] ?? 1.0) * f);
     }
     var ranked = rrfFuse(
-      [fts, tri, semLeg, tagIntent, recency, named],
-      weights: const [2.0, 1.0, 1.0, kTagIntentWeight, 0.5, kNameWeight],
+      [fts, tri, tagIntent, recency, named],
+      weights: const [2.0, 1.0, kTagIntentWeight, 0.5, kNameWeight],
       boostUids: scope == Scope.vault ? null : promotedUids(),
       boostFactor: kKeptBoostFactor,
       factors: factors,
@@ -3612,208 +3072,7 @@ class RelicDb {
     return [for (final e in entries) e.key];
   }
 
-  // --- vectors (semantic search) ---
-
-  /// Drop every stored embedding (the embedding model changed; see
-  /// LocalDeskRepo._noteVectorModel). The backfill pass rebuilds them.
-  void clearVectors() => _db.execute('DELETE FROM vectors');
-
-  /// Replace ALL stored chunk vectors for [uid] atomically. Chunk 0 is the
-  /// whole-doc embedding; further entries cover long-document chunks. An empty
-  /// [chunks] is a no-op; clearing happens via delete or [clearVectors].
-  void upsertVectors(String uid, List<List<double>> chunks) {
-    if (chunks.isEmpty) return;
-    _db.execute('BEGIN');
-    try {
-      _db.execute('DELETE FROM vectors WHERE uid = ?', [uid]);
-      for (var i = 0; i < chunks.length; i++) {
-        final bytes = Float32List.fromList(chunks[i]).buffer.asUint8List();
-        _db.execute(
-          'INSERT INTO vectors (uid, chunk, dim, vec) VALUES (?,?,?,?)',
-          [uid, i, chunks[i].length, bytes],
-        );
-      }
-      _db.execute('COMMIT');
-    } catch (e) {
-      _db.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  void upsertVector(String uid, List<double> vec) => upsertVectors(uid, [vec]);
-
-  // --- open-vocabulary tag vocabulary ---------------------------------------
-
-  /// Current representatives with their **group** totals — the shape
-  /// `sift tags bound` wants as `vocabulary`. A representative's count is the
-  /// sum over its whole group, because that is what promotion is measured on.
-  List<TagVocabRow> tagVocabReps() {
-    final rs = _db.select('''
-      SELECT v.tag AS tag, v.dim AS dim, v.vec AS vec,
-             (SELECT SUM(w.count) FROM tag_vocab w WHERE w.canonical = v.tag) AS total
-      FROM tag_vocab v WHERE v.tag = v.canonical
-    ''');
-    return [
-      for (final r in rs)
-        TagVocabRow(
-          tag: r['tag'] as String,
-          canonical: r['tag'] as String,
-          count: (r['total'] as int?) ?? 0,
-          vec: _vecOf(r['vec'], (r['dim'] as int?) ?? 0),
-        ),
-    ];
-  }
-
-  /// Every row, aliases included — what reconcile needs (see the table comment).
-  List<TagVocabRow> tagVocabAll() {
-    final rs = _db.select(
-      'SELECT tag, canonical, count, dim, vec FROM tag_vocab',
-    );
-    return [
-      for (final r in rs)
-        TagVocabRow(
-          tag: r['tag'] as String,
-          canonical: r['canonical'] as String,
-          count: (r['count'] as int?) ?? 0,
-          vec: _vecOf(r['vec'], (r['dim'] as int?) ?? 0),
-        ),
-    ];
-  }
-
-  static List<double> _vecOf(Object? blob, int dim) {
-    if (blob is! Uint8List || dim == 0) return const [];
-    return Float32List.view(blob.buffer, blob.offsetInBytes, dim).toList();
-  }
-
-  /// Record one batch of emissions: bump each emitted string's own count,
-  /// inserting it (with its vector) the first time it is seen.
-  ///
-  /// [emitted] may repeat — repetition is the promotion signal. [mapping] is
-  /// the sidecar's `emitted -> canonical`, and [vectors] its `added` payload.
-  void recordTagEmissions(
-    List<String> emitted,
-    Map<String, String> mapping,
-    Map<String, List<double>> vectors,
-  ) {
-    if (emitted.isEmpty) return;
-    _db.execute('BEGIN');
-    try {
-      for (final t in emitted) {
-        final canonical = mapping[t] ?? t;
-        final vec = vectors[t];
-        _db.execute(
-          '''
-          INSERT INTO tag_vocab (tag, canonical, count, dim, vec)
-          VALUES (?, ?, 1, ?, ?)
-          ON CONFLICT(tag) DO UPDATE SET count = count + 1
-          ''',
-          [
-            t,
-            canonical,
-            vec?.length ?? 0,
-            vec == null ? null : Float32List.fromList(vec).buffer.asUint8List(),
-          ],
-        );
-      }
-      _db.execute('COMMIT');
-    } catch (e) {
-      _db.execute('ROLLBACK');
-      rethrow;
-    }
-  }
-
-  /// Canonical forms that have NOT yet earned a visible facet chip — group
-  /// total below [minCount]. They stay in `relics.tags` so full-text search
-  /// finds them; the UI just doesn't render them as chips.
-  Set<String> provisionalTags(int minCount) {
-    final rs = _db.select(
-      '''
-      SELECT canonical, SUM(count) AS total FROM tag_vocab
-      GROUP BY canonical HAVING total < ?
-      ''',
-      [minCount],
-    );
-    return {for (final r in rs) r['canonical'] as String};
-  }
-
-  /// Apply a reconcile mapping: repoint every row at its new representative and
-  /// rewrite the stored tags of every relic that used an old one.
-  ///
-  /// Returns the number of relics rewritten.
-  int applyTagReconcile(Map<String, String> mapping) {
-    final moved = {
-      for (final e in mapping.entries)
-        if (e.key != e.value) e.key: e.value,
-    };
-    if (moved.isEmpty) return 0;
-    var touched = 0;
-    _db.execute('BEGIN');
-    try {
-      for (final e in mapping.entries) {
-        _db.execute('UPDATE tag_vocab SET canonical = ? WHERE tag = ?', [
-          e.value,
-          e.key,
-        ]);
-      }
-      // Only relics actually carrying a moved tag need rewriting.
-      final rows = _db.select('SELECT uid, tags FROM relics WHERE tags IS NOT NULL');
-      for (final row in rows) {
-        final tags = _jsonList(row['tags']);
-        var changed = false;
-        final out = <String>[];
-        for (final t in tags) {
-          final to = moved[t];
-          if (to == null) {
-            if (!out.contains(t)) out.add(t);
-            continue;
-          }
-          changed = true;
-          if (!out.contains(to)) out.add(to);
-        }
-        if (!changed) continue;
-        _db.execute('UPDATE relics SET tags = ? WHERE uid = ?', [
-          jsonEncode(out),
-          row['uid'],
-        ]);
-        touched++;
-      }
-      _db.execute('COMMIT');
-    } catch (e) {
-      _db.execute('ROLLBACK');
-      rethrow;
-    }
-    if (touched > 0) _reindexAll(_db);
-    return touched;
-  }
-
-  bool hasVector(String uid) => _db.select(
-    'SELECT 1 FROM vectors WHERE uid = ? LIMIT 1',
-    [uid],
-  ).isNotEmpty;
-
-  /// Number of relics with at least one stored embedding.
-  int get vectorCount =>
-      (_db.select('SELECT COUNT(DISTINCT uid) AS n FROM vectors').first['n']
-          as int);
-
-  /// All stored vectors (one row per chunk), for brute-force cosine search.
-  List<({String uid, int chunk, Float32List vec})> allVectors() => _db
-      .select('SELECT uid, chunk, dim, vec FROM vectors ORDER BY uid, chunk')
-      .map((r) {
-        final blob = r['vec'] as Uint8List;
-        final dim = r['dim'] as int;
-        final f = blob.buffer.asFloat32List(blob.offsetInBytes, dim);
-        return (
-          uid: r['uid'] as String,
-          chunk: r['chunk'] as int,
-          vec: Float32List.fromList(f),
-        );
-      })
-      .toList();
-
-  /// Uids of all vault (promoted) relics — the allow-set for vault-scoped
-  /// semantic search (filtering BEFORE top-K, so strong vault matches aren't
-  /// truncated away by unpromoted neighbors).
+  /// Uids of all vault (promoted) relics — the used to boost kept items.
   Set<String> promotedUids() => _db
       .select('SELECT uid FROM relics WHERE promoted = 1 AND held_by IS NULL')
       .map((r) => r['uid'] as String)
@@ -4203,22 +3462,3 @@ class RelicDb {
   }
 }
 
-/// One row of the open-vocabulary tag vocabulary: an emitted tag string, the
-/// representative it snapped onto, how often it was emitted, and its embedding.
-class TagVocabRow {
-  final String tag;
-  final String canonical;
-  final int count;
-  final List<double> vec;
-  const TagVocabRow({
-    required this.tag,
-    required this.canonical,
-    required this.count,
-    required this.vec,
-  });
-
-  bool get isRepresentative => tag == canonical;
-
-  /// The wire shape `sift tags bound` accepts as a `vocabulary` entry.
-  Map<String, dynamic> toJson() => {'tag': tag, 'count': count, 'vec': vec};
-}

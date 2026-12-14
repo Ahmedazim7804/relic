@@ -29,7 +29,6 @@ import '../platform/input_injector.dart';
 import '../platform/running_apps.dart';
 import '../platform/shell.dart';
 import '../platform/tray_support.dart';
-import '../data/sift.dart' show SiftSidecar;
 import '../data/local_desk_repo.dart';
 import '../models/relic.dart' show relativeAge, formatCaptureDate;
 import '../data/selfhost_link.dart';
@@ -83,7 +82,7 @@ class _SettingsViewState extends State<SettingsView>
   List<(String, IconData)> get _sections => [
     ('General', LucideIcons.slidersHorizontal),
     ('Capture', LucideIcons.clipboard),
-    ('Search and AI', LucideIcons.sparkles),
+    ('Search', LucideIcons.search),
     ('Vault and storage', LucideIcons.vault),
     ('Sync and account', LucideIcons.userRound),
     ('About', LucideIcons.info),
@@ -94,10 +93,6 @@ class _SettingsViewState extends State<SettingsView>
   bool _storageBusy = false;
   bool _personalCleared = false;
 
-  // Search & AI: downloaded-models size (null = loading) + remove feedback
-  int? _modelsBytes;
-  SiftStatus? _lastSiftStatus;
-  String _modelsMsg = '';
   bool _diagCopied = false;
 
   // app version (single-sourced from pubspec via package_info_plus) + the
@@ -195,8 +190,6 @@ class _SettingsViewState extends State<SettingsView>
       if (!_deviceF.hasFocus) widget.repo.setDeviceName(_deviceCtl.text);
     });
     _loadVersion();
-    _lastSiftStatus = widget.repo.siftStatus;
-    _loadModelsBytes();
     if (Platform.isMacOS) {
       // Watch for resumes so the grant row refreshes itself when the user
       // comes back from System Settings.
@@ -246,11 +239,6 @@ class _SettingsViewState extends State<SettingsView>
     }
   }
 
-  Future<void> _loadModelsBytes() async {
-    final b = await widget.repo.modelsBytes();
-    if (mounted) setState(() => _modelsBytes = b);
-  }
-
   Future<void> _loadVersion() async {
     try {
       final info = await PackageInfo.fromPlatform();
@@ -273,13 +261,6 @@ class _SettingsViewState extends State<SettingsView>
 
   void _onRepo() {
     if (!mounted) return;
-    // A download finishing or a removal completing changes siftStatus —
-    // that's the cue to re-measure the models dir.
-    final s = widget.repo.siftStatus;
-    if (s != _lastSiftStatus) {
-      _lastSiftStatus = s;
-      _loadModelsBytes();
-    }
     setState(() {});
   }
 
@@ -580,7 +561,7 @@ class _SettingsViewState extends State<SettingsView>
       case 2:
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [_paneTitle(c, 'Search and AI', help: 'settings.searchAi'), _mlSection(c)],
+          children: [_paneTitle(c, 'Search', help: 'settings.searchAi'), _searchSection(c)],
         );
       case 3:
         return _storagePane(c);
@@ -3022,136 +3003,11 @@ class _SettingsViewState extends State<SettingsView>
     );
   }
 
-  Widget _mlSection(RelicColors c) {
+  Widget _searchSection(RelicColors c) {
     final repo = widget.repo;
-    final available = repo.mlAvailable;
-    final (status, statusColor) = switch (repo.siftStatus) {
-      SiftStatus.unavailable => (
-        // The binary is sift.exe on Windows, sift on macOS — name the right one.
-        'Engine not found. Bundle ${SiftSidecar.binaryName}',
-        c.textFaintest,
-      ),
-      SiftStatus.off => ('Off', c.textMuted),
-      SiftStatus.downloading => (
-        'Downloading models (~750 MB, one-time)…',
-        c.accentMuted,
-      ),
-      SiftStatus.stageA => ('Basic tags now · loading ML models…', c.accentMuted),
-      SiftStatus.keywordOnly => (
-        'Ready: semantic search off (embeddings disabled)',
-        c.textMuted,
-      ),
-      SiftStatus.ready => ('Ready: full local ML', c.successDim),
-    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _row(
-          c,
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'On-device smart tags',
-                      style: RelicTheme.sans(size: 13, color: c.text),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Classifies saved (Vault) items locally: categories, content tags, and searchable OCR text from images. Nothing leaves your device.',
-                      style: RelicTheme.sans(
-                        size: 11.5,
-                        color: c.textMuted,
-                        height: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-                    Text(
-                      status,
-                      style: RelicTheme.mono(size: 10, color: statusColor),
-                    ),
-                    if (repo.mlEnrich && repo.enrichBacklog > 0) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        'tagging ${_fmtCount(repo.enrichBacklog)} items…',
-                        style: RelicTheme.mono(size: 10, color: c.accentMuted),
-                      ),
-                    ],
-                    if (repo.mlEnrich && repo.searchBacklog > 0) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        'updating search for ${_fmtCount(repo.searchBacklog)} items…',
-                        style: RelicTheme.mono(size: 10, color: c.accentMuted),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              const SizedBox(width: 16),
-              SettingsToggle(
-                on: repo.mlEnrich,
-                onTap: available
-                    ? () => repo.setMlEnrich(!repo.mlEnrich)
-                    : () {},
-              ),
-            ],
-          ),
-        ),
-        if (repo.mlEnrich) ...[
-          _toggleRow(
-            c,
-            'Image text (OCR)',
-            repo.aiOcr,
-            repo.setAiOcr,
-            sub: 'Pull searchable text out of images and screenshots.',
-          ),
-          _toggleRow(
-            c,
-            'Smart content tags',
-            repo.aiImageTags,
-            repo.setAiImageTags,
-            sub:
-                'Tag what an image shows (people, animal, product…). The primary category is kept either way.',
-          ),
-          _toggleRow(
-            c,
-            'Semantic search',
-            repo.aiEmbeddings,
-            repo.setAiEmbeddings,
-            sub:
-                'Embed items so you can search by meaning, not just keywords. Off makes search lexical-only.',
-          ),
-          _toggleRow(
-            c,
-            'Remember where copies came from',
-            repo.aiContext,
-            repo.setAiContext,
-            sub:
-                'Note the window, the page link and the words around what you copy, so titles and search know what it was for. Stays on this device and never syncs. Never kept for passwords or keys. Off forgets it all.',
-          ),
-          _toggleRow(
-            c,
-            'Describe items',
-            repo.describeItems,
-            repo.setDescribeItems,
-            sub:
-                'Give each new item a short title and topic tags, so you can search what a photo shows or what a copy was for. Uses a one-time ~666 MB download and about a second of background work per item.',
-          ),
-          _analysisSpeedRow(c),
-          // Only meaningful once descriptions are on at all.
-          if (repo.describeItems)
-            _toggleRow(
-              c,
-              'Describe history too',
-              repo.describeEverything,
-              repo.setDescribeEverything,
-              sub:
-                  'Also describe clipboard items you never saved to the vault, not just vault items and photos. Each costs about a second in the background. Turn off to describe vault items only.',
-            ),
-        ],
-        if (repo.mlAvailable) _modelsRow(c),
         _toggleRow(
           c,
           'Personalized ranking',
@@ -3198,110 +3054,6 @@ class _SettingsViewState extends State<SettingsView>
             last: true,
           ),
       ],
-    );
-  }
-
-  /// Downloaded-models footprint + reclaim. The models are a roach motel
-  /// otherwise: toggling smart tags off leaves ~1 GB on disk forever.
-  Widget _modelsRow(RelicColors c) {
-    final repo = widget.repo;
-    final bytes = _modelsBytes;
-    if (bytes != null && bytes == 0 && !repo.downloadingModels) {
-      return const SizedBox.shrink(); // nothing downloaded, nothing to say
-    }
-    final canRemove = !repo.mlEnrich &&
-        !repo.downloadingModels &&
-        !repo.removingModels &&
-        (bytes ?? 0) > 0;
-    return _row(
-      c,
-      Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Downloaded ML models',
-                    style: RelicTheme.sans(size: 13, color: c.text)),
-                const SizedBox(height: 2),
-                Text(
-                  'Power smart tags and semantic search. Remove them to reclaim the space; they re-download if you turn smart tags back on.${repo.mlEnrich ? ' Turn off on-device smart tags first.' : ''}',
-                  style: RelicTheme.sans(
-                      size: 11.5, color: c.textMuted, height: 1.4),
-                ),
-                if (_modelsMsg.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Text(_modelsMsg,
-                      style: RelicTheme.mono(size: 10.5, color: c.success)),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          Text(
-            bytes == null ? '…' : _fmtBytes(bytes),
-            style: RelicTheme.mono(size: 12, color: c.textSecondary),
-          ),
-          const SizedBox(width: 10),
-          _btn(
-            c,
-            repo.removingModels ? 'Removing…' : 'Remove',
-            LucideIcons.trash2,
-            danger: true,
-            onTap: canRemove ? _removeModels : null,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _removeModels() async {
-    setState(() => _modelsMsg = '');
-    final freed = await widget.repo.removeModels();
-    await _loadModelsBytes();
-    if (!mounted) return;
-    setState(() =>
-        _modelsMsg = freed > 0 ? 'Freed ${_fmtBytes(freed)}.' : '');
-    if (freed > 0) {
-      Timer(const Duration(seconds: 4), () {
-        if (mounted) setState(() => _modelsMsg = '');
-      });
-    }
-  }
-
-  Widget _analysisSpeedRow(RelicColors c) {
-    final speeds = AnalysisSpeed.values;
-    final sel = speeds.indexOf(widget.repo.analysisSpeed);
-    return _row(
-      c,
-      Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Analysis speed',
-                  style: RelicTheme.sans(size: 13, color: c.text),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'How much CPU the background passes may use. Gentle keeps an old '
-                  'or busy machine responsive; Fast finishes sooner but competes '
-                  'with what you are doing.',
-                  style: RelicTheme.sans(size: 11.5, color: c.textMuted),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          _Segmented(
-            options: [for (final s in speeds) s.label],
-            selected: sel < 0 ? 1 : sel,
-            onChanged: (i) => widget.repo.setAnalysisSpeed(speeds[i]),
-          ),
-        ],
-      ),
     );
   }
 

@@ -1,9 +1,7 @@
 // Client-side search for the web vault — a browser port of the desktop's
 // fused ranking (local_desk_repo.dart): lexical + trigram (typo/substring)
 // + tag + tag-intent legs fused with weighted Reciprocal Rank Fusion, plus a
-// low-weight recency leg so two similar hits break toward the newer one. The
-// desktop's semantic-vector leg needs the on-device ML sidecar and stays
-// desktop-only.
+// low-weight recency leg so two similar hits break toward the newer one.
 //
 // Query syntax (same spirit as the apps):
 //   plain words        any-field match, typo-tolerant
@@ -143,7 +141,7 @@ function triSimilarity(query: Set<string>, hay: Set<string>): number {
 // ---- RRF fusion ----------------------------------------------------------------
 
 // Mirrors the desktop constants: lexical 2.0, trigram 1.0, tag 0.4,
-// tag-intent 2.0, recency 0.5, k=60 (semantic leg omitted — desktop-only ML).
+// tag-intent 2.0, recency 0.5, k=60 
 const W_LEX = 2.0;
 const W_TRI = 1.0;
 const W_TAG = 0.4;

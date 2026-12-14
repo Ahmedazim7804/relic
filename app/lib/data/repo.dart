@@ -348,17 +348,6 @@ abstract class RelicRepo {
   void reverseStack() {}
   void clearStack() {}
 
-  /// Open-vocabulary machine tags that have been seen only once and so have not
-  /// earned a facet chip yet (see relic-sift/src/tag_vocab.rs). They remain on
-  /// their relics and stay fully searchable — this only suppresses the chip.
-  /// Empty everywhere the local labeler doesn't run.
-  Set<String> get provisionalTags => const {};
-
-  /// Uids whose on-device analysis pass (tags, OCR, generated title) is queued
-  /// or running, so the UI can show a spinner instead of a bare row. Empty
-  /// everywhere the local pipeline doesn't run.
-  Set<String> get analyzingUids => const {};
-
   // --- windowed, query-driven result set the popup binds to ---
   /// The currently-loaded page window for the active query/scope (newest first).
   List<Relic> get visible;
@@ -776,14 +765,6 @@ class MemoryRepo implements RelicRepo {
   @override
   bool get snippets => false;
 
-  @override
-  Set<String> get provisionalTags => const {};
-
-  /// Uids whose on-device analysis pass (tags, OCR, generated title) is queued
-  /// or running, so the UI can show a spinner instead of a bare row. Empty
-  /// everywhere the local pipeline doesn't run.
-  @override
-  Set<String> get analyzingUids => const {};
   @override
   bool get syncEnabled => false;
   @override

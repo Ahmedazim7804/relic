@@ -66,7 +66,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
 
     // New effective defaults on a fresh (or never-customized) install.
     expect(repo.pasteOnSelect, isTrue);

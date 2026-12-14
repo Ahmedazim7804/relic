@@ -26,7 +26,6 @@ body:
         - Web vault (relic.space/vault)
         - Self-host server
         - CLI (relic)
-        - Sift sidecar
     validations:
       required: true
   - type: dropdown

@@ -117,28 +117,6 @@ Future<List<Relic?>> _openRelicEnvelopes(
   return out;
 }
 
-/// Open every AI record envelope under [mk], keyed by uid, off the UI
-/// isolate. Records that will not open are simply absent from the map.
-Future<Map<String, Map<String, dynamic>>> openAiEnvelopes(
-        Uint8List mk, List<Map<String, dynamic>> envs) =>
-    offThread(() => _openAiEnvelopes(mk, envs));
-
-Future<Map<String, Map<String, dynamic>>> _openAiEnvelopes(
-    Uint8List mk, List<Map<String, dynamic>> envs) async {
-  final out = <String, Map<String, dynamic>>{};
-  for (final env in envs) {
-    try {
-      final uid = env['uid'] as String;
-      final p = await RelicCrypto.openAiPayload(
-          mk, uid, env['n'] as String, env['ct'] as String);
-      if (p != null) out[uid] = p;
-    } catch (_) {
-      // Not ours to read, or not a record at all.
-    }
-  }
-  return out;
-}
-
 /// The search index text for [relics], derived off the UI isolate. See
 /// [RelicDb.deriveIndexText] for why this is the expensive half of indexing.
 Future<List<IndexText>> deriveIndexTextOffThread(List<Relic> relics) =>

@@ -20,13 +20,6 @@
 #ifndef CliExe
   #define CliExe "..\..\target\release\relic.exe"
 #endif
-; The `sift` on-device ML sidecar (relic-sift). Built by the release script via
-; `cargo build --release -p relic-sift`. Ships next to relic_app.exe (in {app})
-; so the app's SiftSidecar.locate() finds it; onnxruntime.dll + the ONNX models
-; are fetched at first ML use by `sift models download`. Override with /DSiftExe=.
-#ifndef SiftExe
-  #define SiftExe "..\..\target\release\sift.exe"
-#endif
 
 [Setup]
 ; Keep this GUID stable across releases so upgrades replace in place.
@@ -67,12 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; Excludes sift.exe: the sidecar ships via its own entry below (built + signed at
-; target\release). A stray copy in BuildDir would otherwise ride the wildcard as
-; a SECOND sift.exe entry — Inno lets the later entry win so installs stayed
-; correct, but it bloated the installer and broke innounp-based extraction
-; (Scoop), which keeps duplicates as "sift,1.exe"/"sift,2.exe".
-Source: "{#BuildDir}\*"; DestDir: "{app}"; Excludes: "sift.exe"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; The `relic` CLI: a lightweight, agent-facing shim over the local vault. It is
 ; self-contained (only needs the MSVC runtime the app already ships), so it goes
 ; in its own subdir — that lets us put just it on PATH, not the whole app dir.
@@ -83,9 +71,12 @@ Source: "{#CliExe}"; DestDir: "{app}\cli"; DestName: "relic.exe"; Flags: ignorev
 Source: "{#BuildDir}\msvcp140.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\vcruntime140.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
 Source: "{#BuildDir}\vcruntime140_1.dll"; DestDir: "{app}\cli"; Flags: ignoreversion
-; The `sift` ML sidecar must sit BESIDE relic_app.exe in {app} root (that's where
-; SiftSidecar.locate() looks first). Models/onnxruntime.dll download at first use.
-Source: "{#SiftExe}"; DestDir: "{app}"; DestName: "sift.exe"; Flags: ignoreversion
+
+[InstallDelete]
+; The on-device AI was removed; take its files out of upgraded installs.
+Type: files; Name: "{app}\sift.exe"
+Type: files; Name: "{app}\sift,*.exe"
+Type: files; Name: "{app}\onnxruntime*.dll"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

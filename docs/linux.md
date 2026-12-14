@@ -76,14 +76,6 @@ executable path the process sees. An AppImage is mounted at a fresh
 `/tmp/.mount_XXXXXX` every run, so an entry written from the running path would
 work until your next reboot and then silently stop.
 
-## On-device AI
-
-`sift`, the local model sidecar, ships beside the app in both artifacts,
-together with `libonnxruntime.so`. Nothing is downloaded at install time and
-nothing leaves your machine. If you build from source instead,
-`sift models download` fetches the matching onnxruntime for `linux-x64` from
-our mirror.
-
 ## Known gaps
 
 - Only x86_64 today. No aarch64 build.

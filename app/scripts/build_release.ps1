@@ -110,20 +110,6 @@ try {
 $cliExe = Join-Path $repoDir "target\release\relic.exe"
 if (-not (Test-Path $cliExe)) { throw "CLI build output not found: $cliExe" }
 
-# 2c. Build the `sift` on-device ML sidecar (relic-sift — the workspace crate;
-# relic-sift-next is a stale out-of-workspace experiment). Building from source
-# here guarantees the shipped binary matches the current relic-sift. It ships
-# beside relic_app.exe so SiftSidecar.locate() finds it; onnxruntime.dll + the
-# ONNX models are fetched at first ML use by `sift models download`.
-Write-Host "==> cargo build --release -p relic-sift --bin sift"
-Push-Location $repoDir
-try {
-  & cargo build --release -p relic-sift --bin sift
-  if ($LASTEXITCODE -ne 0) { throw "cargo build (relic-sift) failed" }
-} finally { Pop-Location }
-$siftExe = Join-Path $repoDir "target\release\sift.exe"
-if (-not (Test-Path $siftExe)) { throw "sift build output not found: $siftExe" }
-
 # --- tool resolvers ---
 function Get-SignTool {
   $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
@@ -218,13 +204,11 @@ function Invoke-Sign([string]$file) {
   Write-Host "    signed $leaf" -ForegroundColor Green
 }
 
-# 3. Sign the app exe + the bundled CLI + the sift sidecar (optional)
+# 3. Sign the app exe + the bundled CLI (optional)
 Write-Host "==> Sign app executable"
 Invoke-Sign $exe
 Write-Host "==> Sign relic CLI"
 Invoke-Sign $cliExe
-Write-Host "==> Sign sift sidecar"
-Invoke-Sign $siftExe
 
 # 4. Inno Setup
 $iscc = Get-ISCC

@@ -11,10 +11,6 @@ const String helpBase = 'https://relic.space/help';
 const Map<String, String> helpUrls = <String, String>{
   'agents.cli': '$helpBase/cli',
   'agents.skill': '$helpBase/ai-agents',
-  'ai.describe': '$helpBase/describe-items',
-  'ai.ocr': '$helpBase/read-text-in-images',
-  'ai.overview': '$helpBase/on-device-ai',
-  'ai.speed': '$helpBase/analysis-speed',
   'app.update': '$helpBase/updates',
   'backup.export': '$helpBase/export',
   'backup.restore': '$helpBase/restore',

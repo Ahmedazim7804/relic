@@ -26,7 +26,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false); // keep the test hermetic (no sift sidecar)
 
     // New text: captured, promoted, attributed.
     final res = await repo.captureForAnnotate(
@@ -89,7 +88,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
     // .bin so document text extraction has nothing to do with them.
     final dir = Directory('$sandbox${Platform.pathSeparator}copied');
     dir.createSync(recursive: true);

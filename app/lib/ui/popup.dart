@@ -584,7 +584,7 @@ class _PopupViewState extends State<PopupView> {
           targetKey: _kSearch,
           title: 'Find anything, instantly',
           body:
-              'Search by keyword or by meaning. Relic reads text, screenshots and files on-device, so "that receipt" or "the api key" just finds it.',
+              'Search by any word, part of one, or a tag. Small typos still find it.',
           helpKey: 'find.search',
         ),
         CoachStep(
@@ -3461,11 +3461,7 @@ class _PopupViewState extends State<PopupView> {
                                 relic: r,
                                 uploadFraction: widget.repo.uploadFraction(r),
                                 dupDevices: grouped[i].dupDevices,
-                                provisionalTags: widget.repo.provisionalTags,
                                 query: _searchCtl.text,
-                                analyzing: widget.repo.analyzingUids.contains(
-                                  r.uid,
-                                ),
                                 selected: i == _selected,
                                 bulkSelected: _multiSel.containsKey(r.uid),
                                 nowSecs: _now,

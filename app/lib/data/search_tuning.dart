@@ -16,8 +16,8 @@ class TuningKnob {
   final double step;
 }
 
-/// Live overrides for the desktop hybrid search ranking, for tuning a new
-/// embedding model by feel on a real vault.
+/// Live overrides for the desktop hybrid search ranking, for tuning by feel
+/// on a real vault.
 ///
 /// Off unless the app was started with `RELIC_SEARCH_TUNING=1`; then
 /// Ctrl+Shift+F9 opens the panel (ui/search_tuning_panel.dart). Each knob
@@ -38,10 +38,6 @@ class SearchTuning extends ChangeNotifier {
     TuningKnob('fts', 'Keyword', 'Weight of exact word matches (bm25).', 0, 4),
     TuningKnob('tri', 'Partial word',
         'Weight of substring and typo matches (trigram).', 0, 3),
-    TuningKnob('sem', 'Meaning',
-        'Weight of the embedding (semantic) matches.', 0, 4),
-    TuningKnob('tag', 'Tag expansion',
-        'Weight of items whose tags sit near the query in meaning.', 0, 3),
     TuningKnob('tagIntent', 'Tag named',
         'Weight of items tagged with a word the query literally says.', 0, 4),
     TuningKnob('recency', 'Recency',
@@ -54,14 +50,6 @@ class SearchTuning extends ChangeNotifier {
     TuningKnob('kept', 'Kept boost',
         'Score multiplier for kept items in All (tie-break).', 1, 1.5,
         step: 0.01),
-    TuningKnob('semFloor', 'Meaning cutoff',
-        'Lowest cosine a semantic match may have and still count.', -0.1, 0.6,
-        step: 0.01),
-    TuningKnob('tagFloor', 'Tag cutoff',
-        'Lowest cosine for a query to fire a tag.', -0.1, 0.7, step: 0.01),
-    TuningKnob('tagSpread', 'Tag spread',
-        'How far below the best tag a second tag may be and still fire.', 0,
-        0.3, step: 0.01),
     TuningKnob('rrfK', 'Rank smoothing',
         'RRF k. Lower makes the top ranks of each leg count for more.', 5, 120,
         step: 1),

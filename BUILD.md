@@ -9,7 +9,7 @@ git clone https://github.com/RelicSync/relic
 cd relic
 ```
 
-The Rust crates (`relic-core`, `relic-sift`, `relic-cli`) build through the root
+The Rust crates (`relic-core`, `relic-cli`) build through the root
 `Cargo.toml` workspace, so run `cargo` from the repository root.
 
 ---
@@ -20,7 +20,7 @@ The Rust crates (`relic-core`, `relic-sift`, `relic-cli`) build through the root
 |---|---|---|
 | Flutter | stable channel (3.44.x at time of writing) | `app/` |
 | Dart | 3.12.2 or newer within 3.x (the app pins `sdk: ^3.12.2`; the Flutter SDK bundles a matching Dart) | `app/`, `crypto/` |
-| Rust | stable (1.95 or newer) | `relic-core`, `relic-sift`, `relic-cli` |
+| Rust | stable (1.95 or newer) | `relic-core`, `relic-cli` |
 | Node | 22 or newer | `worker/`, `selfhost/` |
 | JDK | 17 | Android builds |
 | Visual Studio 2022 Build Tools, Desktop development with C++ | latest | Windows desktop builds |
@@ -78,7 +78,7 @@ missing on the machine running Relic, paste-back reports itself unavailable
 and everything else still works.
 
 To produce the release artifacts (a tarball, and an AppImage with
-`--appimage`), which also bundles `sift`, `libonnxruntime.so` and the `relic`
+`--appimage`), which also bundles the `relic`
 CLI beside the app:
 
 ```sh
@@ -122,41 +122,6 @@ flutter test
 ```
 
 Neither needs a secret or a network account.
-
----
-
-## `relic-sift/` — the on-device AI sidecar
-
-```sh
-cargo build --release -p relic-sift
-```
-
-The binary is `sift`. It speaks NDJSON over stdin/stdout with no port and no
-token; the app spawns it as a child process.
-
-**Models are downloaded at runtime, not bundled and not in this repository.**
-The first classification run fetches the ~750 MB core model set (12 files) from
-a public mirror, into `%LOCALAPPDATA%\relic-sift\models` (override with
-`RELIC_SIFT_HOME`). The optional labeling model is a further ~666 MB and is
-fetched only when you first use `--label`. Everything downloaded is permissively
-licensed.
-
-To build and run with no network at all:
-
-```sh
-sift classify --text "hello" --offline    # or --no-ml
-```
-
-Without models the pipeline degrades gracefully to its deterministic stage
-(regex, entropy, magic-byte routing) and still works.
-
-Useful checks:
-
-```sh
-sift doctor              # verify the install
-sift models status       # what is downloaded
-sift models download     # fetch the core set explicitly
-```
 
 ---
 

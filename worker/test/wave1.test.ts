@@ -68,9 +68,6 @@ describe("RL_SYNC data-plane gate", () => {
     ["POST", "/blob?id=blob-0000-test"],
     ["GET", "/blob/blob-0000-test"],
     ["POST", "/blob/mpu?id=blob-0000-test"],
-    ["GET", "/ai"],
-    ["POST", "/ai/claim"],
-    ["PUT", "/ai/u1"],
   ];
 
   it("429s every data-plane route when the limiter says no", async () => {

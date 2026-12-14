@@ -18,7 +18,7 @@ export const json = (data: unknown, status = 200): Response =>
 export const err = (status: number, code: string, message: string): Response =>
   Response.json({ error: code, message }, { status, headers: CORS });
 
-/// Page size for the cursor-paginated list routes (listRelics, listAi). The raw
+/// Page size for the cursor-paginated list routes (listRelics). The raw
 /// value came off the query string and was interpolated straight into the SQL
 /// text, so `limit=abc` reached D1 as `LIMIT NaN` and `limit=-1` as an
 /// unbounded scan: a 500 or a full table read rather than a page. Clamped to

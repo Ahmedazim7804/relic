@@ -5,7 +5,6 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:relic_app/data/relic_db.dart';
-import 'package:relic_app/models/copy_context.dart';
 import 'package:relic_app/models/relic.dart';
 import 'package:sqlite3/sqlite3.dart';
 
@@ -24,7 +23,6 @@ void main() {
         promoted: false, byteSize: content.length, device: 'd', tags: const ['chrome'],
         content: content, preview: content,
       ));
-      db.setCopyContext(uid, const CopyContext(title: 'API keys - OpenAI', before: 'x'), 1);
     }
     db.dispose();
     final raw = sqlite3.open(path)
@@ -36,9 +34,7 @@ void main() {
     final up = RelicDb.open(path);
     addTearDown(up.dispose);
     expect(up.getByUid('k')!.isSecret, isTrue);
-    expect(up.copyContextOf('k'), isNull);
     expect(up.getByUid('n')!.isSecret, isFalse);
-    expect(up.copyContextOf('n'), isNotNull);
     final check = sqlite3.open(path);
     addTearDown(check.dispose);
     final ops = check.select("SELECT uid FROM pending_ops WHERE op = 'push'").map((r) => r['uid']).toList();

@@ -71,16 +71,6 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     PRIMARY KEY (uid, op)
 );
 
--- Per-relic embedding for semantic / hybrid search (SPEC §6). Only saved
--- (promoted) relics get a vector — the ephemeral stream stays cheap. `vec` is
--- dim × f32 little-endian (L2-normalized); cosine = dot product, brute-forced
--- at query time. `model` lets a future model change trigger a re-embed.
-CREATE TABLE IF NOT EXISTS vectors (
-    uid   TEXT    PRIMARY KEY,
-    model TEXT    NOT NULL,
-    vec   BLOB    NOT NULL
-);
-
 -- Reference queries (documentation, exercised by the schema test):
 --   ranked search:   SELECT r.* FROM relics_fts f JOIN relics r ON r.id = f.rowid
 --                    WHERE relics_fts MATCH ?1 ORDER BY bm25(relics_fts);

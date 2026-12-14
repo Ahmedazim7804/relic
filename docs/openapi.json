@@ -72,8 +72,7 @@
             "/relic/{uid}",
             "/tombstones",
             "/waiting",
-            "/blob*",
-            "/ai*"
+            "/blob*"
           ],
           "limit": 900,
           "window": 60,
@@ -148,7 +147,6 @@
     { "name": "keyparams", "description": "The per-account key-params record: the Argon2id salt and parameters plus the wrapped master key. Recovering the master key from it needs the passphrase." },
     { "name": "relics", "description": "Encrypted relic envelopes. Last writer wins on `updated_at`; deletes are tombstoned so an offline device cannot bring an item back." },
     { "name": "blobs", "description": "Encrypted blob bytes for image and file relics. Plain upload up to 64 MiB, chunked upload past that." },
-    { "name": "ai", "description": "Sealed AI records (a generated title and tags) and the short work lease that keeps two devices from generating the same one." },
     { "name": "account", "description": "Usage, quotas, the device list, and account deletion." },
     { "name": "pairing", "description": "The zero-knowledge relay behind the QR join flow. It stores opaque sealed blobs for two minutes and never sees a secret." },
     { "name": "shares", "description": "End-to-end encrypted one-way share links. The key travels in the URL fragment and never reaches the server." },
@@ -482,98 +480,6 @@
           "402": { "$ref": "#/components/responses/QuotaExceeded" },
           "403": { "$ref": "#/components/responses/EmailUnverified" },
           "404": { "$ref": "#/components/responses/NotFound" },
-          "413": { "$ref": "#/components/responses/TooLarge" },
-          "429": { "$ref": "#/components/responses/RateLimited" }
-        }
-      }
-    },
-    "/ai": {
-      "get": {
-        "tags": ["ai"],
-        "operationId": "listAiRecords",
-        "summary": "List AI records changed since a point in time",
-        "description": "Same paging as `/relics`, on the records' own `ai_at` timeline so generated titles never disturb relic ordering.",
-        "parameters": [
-          { "$ref": "#/components/parameters/XRelicDevice" },
-          { "$ref": "#/components/parameters/since" },
-          { "$ref": "#/components/parameters/cursor" },
-          { "$ref": "#/components/parameters/limit" }
-        ],
-        "responses": {
-          "200": {
-            "description": "One page.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AiList" } } }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "429": { "$ref": "#/components/responses/RateLimited" }
-        }
-      }
-    },
-    "/ai/claim": {
-      "post": {
-        "tags": ["ai"],
-        "operationId": "claimAiWork",
-        "summary": "Claim a lease on items to enrich",
-        "description": "One device wins a ten-minute lease per uid; the others skip it. Needs `X-Relic-Device`. Up to 64 items per call. Items in neither `granted` nor `done` are leased by a live peer and may be offered again later.",
-        "parameters": [{ "$ref": "#/components/parameters/XRelicDevice" }],
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClaimRequest" } } }
-        },
-        "responses": {
-          "200": {
-            "description": "The outcome for each item.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ClaimResponse" } } }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "429": { "$ref": "#/components/responses/RateLimited" }
-        }
-      }
-    },
-    "/ai/release": {
-      "post": {
-        "tags": ["ai"],
-        "operationId": "releaseAiWork",
-        "summary": "Give back leases this device will not use",
-        "description": "Optional: every lease expires on its own. Needs `X-Relic-Device`.",
-        "parameters": [{ "$ref": "#/components/parameters/XRelicDevice" }],
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseRequest" } } }
-        },
-        "responses": {
-          "200": {
-            "description": "How many leases were released.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ReleaseResponse" } } }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "429": { "$ref": "#/components/responses/RateLimited" }
-        }
-      }
-    },
-    "/ai/{uid}": {
-      "parameters": [{ "$ref": "#/components/parameters/uid" }],
-      "put": {
-        "tags": ["ai"],
-        "operationId": "putAiRecord",
-        "summary": "Publish a sealed AI record",
-        "description": "Not last writer wins. A higher `level` always wins; at equal level the earliest result stands, and a device may amend its own record. A losing write is `stale: true`, which is not an error. The sealed payload is capped at 48 KiB.",
-        "parameters": [{ "$ref": "#/components/parameters/XRelicDevice" }],
-        "requestBody": {
-          "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AiRecord" } } }
-        },
-        "responses": {
-          "200": {
-            "description": "Written, or ignored because another result stands.",
-            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Stale" } } }
-          },
-          "400": { "$ref": "#/components/responses/BadRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
-          "403": { "$ref": "#/components/responses/EmailUnverified" },
           "413": { "$ref": "#/components/responses/TooLarge" },
           "429": { "$ref": "#/components/responses/RateLimited" }
         }
@@ -1074,7 +980,7 @@
       "XRelicDevice": {
         "name": "X-Relic-Device",
         "in": "header",
-        "description": "This device's id (up to 64 characters). Required for the AI lease routes, recommended everywhere: it is how the server skips echoing a write back to its author and how a removed device is cut off early.",
+        "description": "This device's id (up to 64 characters). Recommended everywhere: it is how the server skips echoing a write back to its author and how a removed device is cut off early.",
         "schema": { "type": "string", "maxLength": 64 }
       },
       "uid": {
@@ -1411,73 +1317,6 @@
         "type": "object",
         "required": ["aborted"],
         "properties": { "aborted": { "type": "boolean", "const": true } }
-      },
-      "AiRecord": {
-        "type": "object",
-        "description": "A sealed generated title and tags for one relic.",
-        "required": ["v", "uid", "ai_at", "level", "n", "ct"],
-        "properties": {
-          "v": { "type": "integer", "const": 1 },
-          "uid": { "type": "string" },
-          "ai_at": { "type": "integer", "description": "Unix seconds the result was produced." },
-          "level": { "type": "integer", "description": "The enrichment level of the models that produced it. Higher wins." },
-          "device": { "type": ["string", "null"], "description": "Which device produced it. Set by the server on reads." },
-          "n": { "type": "string", "description": "24-byte nonce, base64." },
-          "ct": { "type": "string", "description": "The sealed payload, base64, at most 48 KiB." }
-        }
-      },
-      "AiList": {
-        "type": "object",
-        "required": ["items", "next_cursor"],
-        "properties": {
-          "items": { "type": "array", "items": { "$ref": "#/components/schemas/AiRecord" } },
-          "next_cursor": { "type": ["string", "null"] }
-        }
-      },
-      "ClaimRequest": {
-        "type": "object",
-        "required": ["items"],
-        "properties": {
-          "items": {
-            "type": "array",
-            "maxItems": 64,
-            "items": {
-              "type": "object",
-              "required": ["uid"],
-              "properties": {
-                "uid": { "type": "string" },
-                "level": { "type": "integer", "default": 0, "description": "The level this device can produce." }
-              }
-            }
-          }
-        }
-      },
-      "ClaimResponse": {
-        "type": "object",
-        "required": ["granted", "done", "lease_expires_at"],
-        "properties": {
-          "granted": { "type": "array", "items": { "type": "string" }, "description": "Uids this device now holds a lease on." },
-          "done": {
-            "type": "array",
-            "description": "Uids that already have a result at this level or higher. Stop asking.",
-            "items": {
-              "type": "object",
-              "required": ["uid", "level"],
-              "properties": { "uid": { "type": "string" }, "level": { "type": "integer" } }
-            }
-          },
-          "lease_expires_at": { "type": "integer", "description": "Unix seconds. Zero when nothing was requested." }
-        }
-      },
-      "ReleaseRequest": {
-        "type": "object",
-        "required": ["uids"],
-        "properties": { "uids": { "type": "array", "items": { "type": "string" } } }
-      },
-      "ReleaseResponse": {
-        "type": "object",
-        "required": ["released"],
-        "properties": { "released": { "type": "integer" } }
       },
       "Account": {
         "type": "object",

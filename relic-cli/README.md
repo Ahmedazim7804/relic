@@ -14,8 +14,7 @@ and blob cache (`%APPDATA%\relic\blobs\`) directly:
   no network. Always current with what the app has.
 - **Writes** mirror the app's own `upsert` exactly (the `relics` row plus the
   `relics_fts` / `relics_tri` full-text indexes and the `pending_ops` sync
-  queue). New relics are left un-enriched so the app's background ML (OCR,
-  captions, tags, embeddings) upgrades them on its next run, and blobs are
+  queue). Blobs are
   staged into the cache so the app uploads them. Nothing is re-implemented that
   the app already does.
 - **No relic-core, no crypto, no async, no credentials.** It requires the

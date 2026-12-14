@@ -190,7 +190,6 @@ export async function deleteAccount(env: Env, auth: Auth): Promise<Response> {
     // return them), so the reservations have to be dropped here explicitly or
     // they would outlive the account they belong to.
     env.DB.prepare("DELETE FROM mpu_state WHERE account_id = ?1").bind(acct),
-    env.DB.prepare("DELETE FROM ai_meta WHERE account_id = ?1").bind(acct),
     env.DB.prepare("DELETE FROM tombstones WHERE account_id = ?1").bind(acct),
     env.DB.prepare("DELETE FROM devices WHERE account_id = ?1").bind(acct),
     env.DB.prepare("DELETE FROM tokens WHERE account_id = ?1").bind(acct),

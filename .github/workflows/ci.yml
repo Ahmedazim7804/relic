@@ -24,9 +24,7 @@ env:
 
 jobs:
   # --------------------------------------------------------------------------
-  # Rust workspace: relic-core, relic-sift, relic-cli.
-  # The ONNX Runtime is loaded dynamically at runtime (`sift models download`),
-  # so nothing here needs model weights or a GPU.
+  # Rust workspace: relic-core, relic-cli.
   # --------------------------------------------------------------------------
   rust:
     name: rust (${{ matrix.crate }})
@@ -34,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [workspace, relic-core, relic-sift, relic-cli]
+        crate: [workspace, relic-core, relic-cli]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # `@stable` is a BRANCH, not a tag, so the pin is that branch's head SHA
@@ -287,12 +285,11 @@ jobs:
             hits="$(grep -rIEn "$PAT" . \
                  --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
                  --exclude-dir=build --exclude-dir=.dart_tool \
-                 --exclude-dir=corpus --exclude-dir=holdout --exclude-dir=test \
+                 --exclude-dir=test \
                  --exclude=ci.yml \
-                 --exclude=classify.rs --exclude=text.rs --exclude=pii.rs \
-                 --exclude=tags.rs --exclude=heuristic_tags.dart \
-                 --exclude=labeler.rs --exclude=pipeline.rs --exclude=sift.rs \
-                 --exclude=lib.rs --exclude=README.md --exclude=install-sift.ps1 \
+                 --exclude=classify.rs \
+                 --exclude=heuristic_tags.dart \
+                 --exclude=lib.rs --exclude=README.md \
                  | grep -v 'scan-ok' || true)"
             if [ -n "$hits" ]; then
               echo "$hits"

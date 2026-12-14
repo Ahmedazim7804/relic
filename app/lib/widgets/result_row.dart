@@ -30,11 +30,6 @@ class ResultRow extends StatefulWidget {
   final VoidCallback onEdit; // double-tap opens the unified edit screen
   final VoidCallback onDelete;
 
-  /// The on-device pass (tags, OCR, generated title) is queued or running for
-  /// this item, so the meta line shows a spinner instead of tags that aren't
-  /// there yet.
-  final bool analyzing;
-
   /// Open this relic's link in the browser. Only shown for items that contain
   /// a URL (see [Relic.hasLink]); null hides the action.
   final VoidCallback? onOpenLink;
@@ -80,12 +75,6 @@ class ResultRow extends StatefulWidget {
   /// "Desktop ×2" for a same-device double capture.
   final List<String> dupDevices;
 
-  /// Machine tags that exist but have not yet earned a chip: open-vocabulary
-  /// tags seen only once (see relic-sift/src/tag_vocab.rs). They stay on the
-  /// relic so search finds them; showing them would fill the row's two chip
-  /// slots with one-off words nobody will ever filter on.
-  final Set<String> provisionalTags;
-
   /// The search as typed, for marking the matched words in the content line.
   final String query;
 
@@ -103,7 +92,6 @@ class ResultRow extends StatefulWidget {
     required this.onPromoteToggle,
     required this.onEdit,
     required this.onDelete,
-    this.analyzing = false,
     this.onOpenLink,
     this.onOpenFile,
     this.onMore,
@@ -116,7 +104,6 @@ class ResultRow extends StatefulWidget {
     this.dupDevices = const [],
     this.onContextMenu,
     this.onSyncBadgeTap,
-    this.provisionalTags = const {},
     this.query = '',
   });
 
@@ -522,33 +509,6 @@ class _ResultRowState extends State<ResultRow> {
         ],
       ));
     }
-    // Local on-device analysis. Sits below the sync states on purpose: those
-    // are about whether the item is safe elsewhere, which matters more than
-    // whether its tags have landed yet.
-    if (widget.analyzing) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SizedBox(
-            width: 10,
-            height: 10,
-            child: CircularProgressIndicator(
-              strokeWidth: 1.5,
-              color: c.accentMuted,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Flexible(
-            child: Text(
-              'Analyzing…',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: RelicTheme.mono(size: 10.5, color: c.accentMuted),
-            ),
-          ),
-        ],
-      );
-    }
     final age = relativeAge(r.createdAt, widget.nowSecs);
     var device = r.device ?? '';
     if (widget.dupDevices.isNotEmpty) {
@@ -563,15 +523,7 @@ class _ResultRowState extends State<ResultRow> {
               : '$device ×${widget.dupDevices.length + 1}');
     }
     final metaPrefix = [device, age].where((s) => s.isNotEmpty).join(' · ');
-    final visible = widget.provisionalTags.isEmpty
-        ? r.allTags
-        : r.allTags
-              .where(
-                (t) =>
-                    r.isUserTag(t) ||
-                    !widget.provisionalTags.contains(t.toLowerCase()),
-              )
-              .toList();
+    final visible = r.allTags;
     final tags = visible.take(2).toList();
     final beyondCap = visible.length - tags.length;
 

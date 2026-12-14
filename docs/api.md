@@ -90,25 +90,6 @@ Deletes relic object + referenced blob (from the envelope's plaintext
 A later `PUT` for a uid with a live tombstone is ignored (`200 {"stale":true}`)
 so offline devices can't resurrect deleted relics.
 
-### AI records — `/ai/*` (generated title + tags, sealed)
-
-The enrichment result for a relic (a title and tags the on-device models
-produced) syncs as its own sealed record so every device shows the same title
-and only one device does the work (`worker/src/ai.ts`). The Worker never sees
-the title: `ct` is sealed under AAD `relic.ai.v1:<uid>`.
-
-- `POST /ai/claim` `{ "items": [{ "uid", "level" }] }` (≤64, needs
-  `X-Relic-Device`) — one device wins a 10-minute lease per uid.
-  → `200 { "granted": [uid], "done": [{ "uid", "level" }], "lease_expires_at" }`.
-  A uid in neither list is leased by a live peer.
-- `POST /ai/release` `{ "uids": [...] }` — hand back leases you will not use.
-  → `200 { "released": n }`.
-- `PUT /ai/:uid` `{ "v": 1, "uid", "ai_at", "level", "n", "ct" }` (`ct` ≤ 48 KiB)
-  — publish. Not LWW: a higher level wins, at equal level the earliest result
-  stands, a device may amend its own. A losing write is `200 { "stale": true }`.
-- `GET /ai?since=<ts>&cursor=<c>&limit=<n≤500>` — pull on the records' own
-  `ai_at` cursor. → `200 { "items": [...], "next_cursor" }`.
-
 ### `GET /tombstones?since=<ts>`
 → `200 { "items": [ { "uid": "...", "deleted_at": ... } ] }`.
 Tombstones are GC'd after **90 days** (`worker/src/sweep.ts`): a device
@@ -209,7 +190,7 @@ keep syncing every device. Unset, the rule reaches nobody.
 A free account syncs every device for its first week (`created_at` + 7 days,
 or a later `accounts.sync_until`). After that one device keeps syncing, and
 every other device gets `403 sync_paused` on the whole data plane (`/relics`,
-`/relic/*`, `/tombstones`, `/waiting`, `/ai*`, `/blob*`) and on
+`/relic/*`, `/tombstones`, `/waiting`, `/blob*`) and on
 `GET /sync/socket`. `/keyparams` stays open so a paused device can sign back in. Reads are included: with reads open, a second device would
 still receive everything, which is half of sync. Account, device, billing,
 share and pairing routes stay open, so a paused device can still pick itself,
@@ -324,7 +305,7 @@ test keeps equal to `worker/wrangler.example.toml`):
 |---|---|---|
 | `public` | /health, /stripe/plans | 30 per minute per IP |
 | `share-view` | /s/:id, /share/:id/blob | 30 per minute per IP |
-| `sync` | the data plane: /keyparams, /relics, /relic/:uid, /tombstones, /waiting, /blob*, /ai* | 900 per minute per account |
+| `sync` | the data plane: /keyparams, /relics, /relic/:uid, /tombstones, /waiting, /blob* | 900 per minute per account |
 | `billing` | /stripe/checkout, /stripe/portal | 12 per minute per account |
 | `share` | creating and revoking shares | 10 per minute per account |
 | `pair` | /pair/* | 40 per minute per account |

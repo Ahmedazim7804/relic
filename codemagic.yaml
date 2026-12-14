@@ -1,6 +1,6 @@
 # Cloud macOS builds for Relic — two workflows on Codemagic's Mac minis:
 #   ios-testflight  Flutter iOS → TestFlight (docs/ios-port.md)
-#   macos-dmg       Flutter macOS desktop + sift sidecar → DMG (docs/macos-port.md)
+#   macos-dmg       Flutter macOS desktop → DMG (docs/macos-port.md)
 #
 # ── One-time setup in the Codemagic UI before the first run ──────────────────
 # 1. codemagic.io → Applications → Add application → connect this GitHub repo.
@@ -63,9 +63,8 @@ workflows:
         # internal TestFlight group in App Store Connect to get the build instantly.
 
   # ── macOS desktop build (docs/macos-port.md Phase 6) ───────────────────────
-  # Unsigned by default: builds the .app + the arm64 `sift` sidecar and packages
-  # an ad-hoc-signed DMG — enough to verify the Swift bridges compile, the Rust
-  # `ort` gating builds on Apple Silicon, and to download and smoke-test on any
+  # Unsigned by default: builds the .app and packages
+  # an ad-hoc-signed DMG — enough to verify the Swift bridges compile and to download and smoke-test on any
   # Mac (right-click → Open past Gatekeeper).
   #
   # To ship SIGNED + NOTARIZED builds from this lane later:
@@ -122,7 +121,7 @@ workflows:
           keychain add-certificates \
             --certificate /tmp/relic_devid.p12 \
             --certificate-password "${RELIC_MAC_CERT_PASSWORD:-}"
-      - name: Build app + sift sidecar, sign, package DMG
+      - name: Build app, sign, package DMG
         script: |
           ARGS=()
           if [ -n "${RELIC_MAC_SIGN_IDENTITY:-}" ]; then
@@ -153,4 +152,3 @@ workflows:
     artifacts:
       - dist/relic-macos-dmg.zip
       - dist/relic_app-macos.app.zip
-      - target/release/sift

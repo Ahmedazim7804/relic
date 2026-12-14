@@ -7,7 +7,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:package_info_plus/package_info_plus.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:super_clipboard/super_clipboard.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -16,14 +15,10 @@ import 'data/api.dart';
 import 'data/boot_trace.dart';
 import 'data/device_directory.dart';
 import 'data/help_urls.dart';
-import 'data/model_download.dart';
-import 'data/onnx_query_encoder.dart';
 import 'data/pairing_link.dart';
-import 'data/query_encoder.dart';
 import 'data/repo.dart';
 import 'data/save_prefs.dart';
 import 'data/sync_plan.dart';
-import 'data/wifi_watch.dart';
 import 'data/worker_repo.dart';
 import 'onboarding/add_device.dart';
 import 'onboarding/onboarding.dart';
@@ -163,15 +158,6 @@ class _Creds {
   static Future<void> setPersonalRank(bool v) =>
       _s.write(key: _kPersonalRank, value: v ? '1' : '0');
 
-  // Search by meaning. On by default: the model is 24 MB and fetches itself
-  // the first time the phone is on Wi-Fi, so nobody has to know it exists.
-  // The files on disk say whether it is usable; this says whether it is
-  // wanted, and only an explicit Off in Settings makes it false.
-  static const _kSemanticSearch = 'relic.search.semantic';
-  static Future<bool> semanticSearch() async =>
-      (await _s.read(key: _kSemanticSearch)) != '0';
-  static Future<void> setSemanticSearch(bool v) =>
-      _s.write(key: _kSemanticSearch, value: v ? '1' : '0');
 }
 
 /// How the app picks light vs dark.
@@ -226,13 +212,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
   bool _pasteRich = true;
   bool _personalRank = true;
 
-  // Search by meaning (the on-phone query model). The pref is what the user
-  // asked for; the manager knows what is on disk; the encoder is handed to
-  // the repo once the files are there.
-  bool _semanticSearch = true;
-  ModelDownloadManager? _semModel;
-  OnnxQueryEncoder? _semEncoder;
-  WifiWatch? _wifi;
 
   /// Where "Save to device" writes, and which choices this device supports
   /// (Downloads needs Android 10+ — see [SavePrefs.options]).
@@ -380,7 +359,7 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
   Future<void> _loadPrefs() async {
     // All independent, so read them concurrently — in series this was seven
     // more Keystore round trips racing the launch screen.
-    final (dev, av, ms, ap, pr, prt, sm, so, sem) = await (
+    final (dev, av, ms, ap, pr, prt, sm, so) = await (
       _Creds.deviceName(),
       _Creds.autoVault(),
       _Creds.maskSecrets(),
@@ -389,7 +368,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
       _Creds.pasteRichText(),
       SavePrefs.mode(),
       SavePrefs.options(),
-      _Creds.semanticSearch(),
     ).wait;
     BootTrace.mark('prefs read');
     if (!mounted) return;
@@ -402,12 +380,7 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
       _pasteRich = prt;
       _saveMode = sm;
       _saveOptions = so;
-      _semanticSearch = sem;
     });
-    // On by default: the first launch on Wi-Fi fetches the model in the
-    // background, a launch after an interrupted download picks it up again,
-    // and ready files just attach. Nothing is asked.
-    if (sem) unawaited(_semanticResume());
     final repo = _repo;
     if (repo != null) {
       repo.deviceLabel = _deviceName;
@@ -434,7 +407,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
     __repo?.sessionRevoked.removeListener(_onRepoChanged);
     __repo?.syncPaused.removeListener(_onRepoChanged);
     _deviceCount.dispose();
-    _semModel?.dispose();
     super.dispose();
   }
 
@@ -511,9 +483,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
     repo.personalRank = _personalRank;
     repo.pasteRichText = _pasteRich;
     repo.onUserCapture = _onUserCapture;
-    if (_semanticSearch && (_semModel?.state.value.isReady ?? false)) {
-      _attachQueryEncoder(repo);
-    }
     // Searching during the first seconds of a launch is answered by the
     // degraded matcher while the real index builds; this repaints with the
     // proper ranking the moment it lands.
@@ -718,25 +687,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
     await _Creds.markPhoneExpectationSeen();
     await Future.delayed(const Duration(milliseconds: 500)); // let the list settle
     await _openPhoneExpectation();
-  }
-
-  /// One line for About and the diagnostics: whether search by meaning is
-  /// on, and how many items it can reach. It tells "no model yet" from "the
-  /// desktop has not embedded anything yet", which is the question anyone
-  /// looking here is asking.
-  String _semanticStatusLine(WorkerRepo repo) {
-    if (!_semanticSearch) return 'Search by meaning: off';
-    final usable = repo.usableVectorCount;
-    final stored = repo.storedVectorCount;
-    if (!(_semModel?.state.value.isReady ?? false)) {
-      return 'Search by meaning: on, getting ready';
-    }
-    if (!repo.semanticSearchActive) {
-      return stored == 0
-          ? 'Search by meaning: on, no vectors from a computer yet'
-          : 'Search by meaning: on, $stored vectors from another model';
-    }
-    return 'Search by meaning: on, $usable of ${repo.all.length} items';
   }
 
   Future<void> _openPhoneExpectation() async {
@@ -1464,7 +1414,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
                     _pasteRichTile(colors, setSheet),
                     _settingLabel(colors, 'SEARCH'),
                     _personalRankTile(colors, setSheet),
-                    _semanticTile(colors, setSheet),
                     if (_personalRank)
                       _sheetItem(colors, LucideIcons.eraser,
                           'Clear learned ranking', () {
@@ -1600,15 +1549,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
                         padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
                         child: Text(
                           'Relic ${_pkg!.version}+${_pkg!.buildNumber}',
-                          style: RelicTheme.mono(
-                              size: 12.5, color: colors.textMuted),
-                        ),
-                      ),
-                    if (_repo != null)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 2, 16, 2),
-                        child: Text(
-                          _semanticStatusLine(_repo!),
                           style: RelicTheme.mono(
                               size: 12.5, color: colors.textMuted),
                         ),
@@ -1770,7 +1710,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
     Clipboard.setData(ClipboardData(
       text: 'Relic$v · Android ${Platform.operatingSystemVersion} · '
           'device $_deviceName · ${repo?.all.length ?? 0} relics\n'
-          '${repo == null ? '' : '${_semanticStatusLine(repo)}\n'}'
           '${BootTrace.report().join('\n')}',
     ));
     _snack('Diagnostics copied');
@@ -1963,156 +1902,6 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
           _Creds.setPersonalRank(v);
         },
       );
-
-  // ---- Search by meaning --------------------------------------------------
-  //
-  // The phone runs a small query encoder trained into the desktop model's
-  // space (about 24 MB, Wi-Fi only, opt-in); the stored vectors come from
-  // the desktop. The full desktop model is a bundle swap away if ever wanted. The row below shows one of three things: off with a one-line
-  // pitch and a Turn on action, downloading with progress, or on with a
-  // Turn off action that unloads the model and deletes the files.
-
-  Future<ModelDownloadManager>? _semManagerFuture;
-
-  /// The download manager, made on first use and kept for the app's life.
-  Future<ModelDownloadManager> _semanticManager() =>
-      _semManagerFuture ??= () async {
-        final support = await getApplicationSupportDirectory();
-        final wifi = _wifi ??= WifiWatch();
-        final m = ModelDownloadManager(
-          dir: Directory('${support.path}${Platform.pathSeparator}models'),
-          bundle: semanticModelStudent,
-          isWifi: wifi.isWifi,
-          wifiChanges: wifi.changes,
-        );
-        await m.refresh();
-        m.state.addListener(_onSemanticState);
-        _semModel = m;
-        return m;
-      }();
-
-  void _onSemanticState() {
-    final m = _semModel;
-    if (m == null) return;
-    if (m.state.value.isReady && _semanticSearch) {
-      final repo = _repo;
-      if (repo != null) _attachQueryEncoder(repo);
-    }
-    if (mounted) setState(() {});
-  }
-
-  /// At boot with the pref on: attach when the files are there, otherwise
-  /// carry on with the download (it resumes from the partial files).
-  Future<void> _semanticResume() async {
-    final m = await _semanticManager();
-    if (m.state.value.isReady) {
-      final repo = _repo;
-      if (repo != null) _attachQueryEncoder(repo);
-    } else {
-      unawaited(m.start());
-    }
-  }
-
-  void _attachQueryEncoder(WorkerRepo repo) {
-    final m = _semModel;
-    if (m == null) return;
-    final enc = _semEncoder ??=
-        OnnxQueryEncoder(OnnxEncoderSpec.studentMiniLm(m.dir.path));
-    enc.recheckFiles();
-    _wireQueryEncoder(repo, enc);
-  }
-
-  void _detachQueryEncoder() {
-    final repo = _repo;
-    if (repo != null) _wireQueryEncoder(repo, null);
-    final enc = _semEncoder;
-    _semEncoder = null;
-    if (enc != null) unawaited(enc.unload());
-  }
-
-  Widget _semanticTile(RelicColors c, StateSetter setSheet) {
-    final m = _semModel;
-    if (m == null) {
-      // Made on the first open; the sheet repaints once it exists.
-      unawaited(_semanticManager().then((_) => setSheet(() {})));
-      return _semanticRow(c, ModelDownloadState.absent);
-    }
-    return ValueListenableBuilder<ModelDownloadState>(
-      valueListenable: m.state,
-      builder: (_, s, _) => _semanticRow(c, s),
-    );
-  }
-
-  /// A plain switch. It is on by default and the model fetches itself, so
-  /// the row never talks about downloads or megabytes; while the files are
-  /// still coming it says so in two words and shows a thin bar.
-  Widget _semanticRow(RelicColors c, ModelDownloadState s) {
-    const base = 'Finds things by what they mean, not just the words.';
-    final String blurb;
-    if (!_semanticSearch) {
-      blurb = base;
-    } else {
-      switch (s.phase) {
-        case ModelDownloadPhase.ready:
-          blurb = base;
-        case ModelDownloadPhase.downloading:
-          blurb = s.waitingForWifi
-              ? 'Getting ready the next time you are on Wi-Fi.'
-              : 'Getting ready.';
-        case ModelDownloadPhase.absent:
-          blurb = 'Getting ready the next time you are on Wi-Fi.';
-        case ModelDownloadPhase.failed:
-          blurb = 'Could not get ready. It will try again.';
-      }
-    }
-    return ListTile(
-      leading: Icon(LucideIcons.brain, color: c.accent, size: 20),
-      title: Text('Search by meaning',
-          style: RelicTheme.sans(size: 15, color: c.text)),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(blurb, style: RelicTheme.sans(size: 11.5, color: c.textMuted)),
-          if (_semanticSearch && s.isDownloading && !s.waitingForWifi)
-            Padding(
-              padding: const EdgeInsets.only(top: 6, right: 8),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(Radii.pill),
-                child: LinearProgressIndicator(
-                  value: s.fraction,
-                  minHeight: 4,
-                  color: c.accent,
-                  backgroundColor: c.border,
-                ),
-              ),
-            ),
-        ],
-      ),
-      trailing: Switch.adaptive(
-        value: _semanticSearch,
-        activeTrackColor: c.accent,
-        onChanged: (on) => on ? _semanticTurnOn() : _semanticTurnOff(),
-      ),
-    );
-  }
-
-  /// On, with no questions: the files come in the background on Wi-Fi.
-  Future<void> _semanticTurnOn() async {
-    _semanticSearch = true;
-    unawaited(_Creds.setSemanticSearch(true));
-    final m = await _semanticManager();
-    unawaited(m.start());
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _semanticTurnOff() async {
-    _semanticSearch = false;
-    unawaited(_Creds.setSemanticSearch(false));
-    _detachQueryEncoder();
-    final m = _semModel;
-    if (m != null) await m.delete();
-    if (mounted) setState(() {});
-  }
 
   /// Where "Save to device" writes. Vertical rows rather than the appearance
   /// chip strip: the labels are too long to sit side by side on a phone, and
@@ -2439,12 +2228,4 @@ class _MobileAppState extends State<MobileApp> with WidgetsBindingObserver {
       ),
     ));
   }
-}
-
-/// The one line that hands the phone's query encoder to the repo, or takes it
-/// back with null. Setting it re-reads every stored vector against the
-/// encoder's space and re-runs the active search; null leaves the lexical
-/// legs on their own.
-void _wireQueryEncoder(WorkerRepo repo, QueryEncoder? encoder) {
-  repo.queryEncoder = encoder;
 }

@@ -24,7 +24,6 @@ void main() {
     WidgetTester tester, {
     required VoidCallback onSelect,
     required VoidCallback onEdit,
-    bool analyzing = false,
   }) => tester.pumpWidget(
     RelicTheme(
       colors: RelicColors.dark,
@@ -39,7 +38,6 @@ void main() {
                 relic: relic,
                 selected: false,
                 nowSecs: 1785000100,
-                analyzing: analyzing,
                 onSelect: onSelect,
                 onCopy: () {},
                 onPromoteToggle: () {},
@@ -203,24 +201,4 @@ void main() {
     });
   });
 
-  group('analysis spinner', () {
-    testWidgets('a queued item says so, with a spinner', (tester) async {
-      await pumpRow(
-        tester,
-        onSelect: () {},
-        onEdit: () {},
-        analyzing: true,
-      );
-
-      expect(find.text('Analyzing…'), findsOneWidget);
-      expect(find.byType(CircularProgressIndicator), findsOneWidget);
-    });
-
-    testWidgets('an analyzed item shows its meta line instead', (tester) async {
-      await pumpRow(tester, onSelect: () {}, onEdit: () {});
-
-      expect(find.text('Analyzing…'), findsNothing);
-      expect(find.byType(CircularProgressIndicator), findsNothing);
-    });
-  });
 }

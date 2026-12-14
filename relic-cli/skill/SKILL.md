@@ -14,7 +14,7 @@ description: >-
 
 `relic` is a thin shim over the Relic desktop app's on-device vault. It reads and
 writes the app's local database and blob cache directly (no network, no keys),
-and the running app handles sync and ML enrichment. It is lightweight and meant
+and the running app handles sync. It is lightweight and meant
 to be driven by an AI agent.
 
 ## Detect + get set up
@@ -69,8 +69,7 @@ relic copy <uid>         # put the relic's text back on the system clipboard
 ```
 
 Writes land in the app's local vault and queue for sync; the running app uploads
-any blobs, pushes to the cloud, and enriches new relics with ML (OCR, captions,
-tags, embeddings). Use `--dry-run` to preview any mutating command. Every
+any blobs and pushes to the cloud. Use `--dry-run` to preview any mutating command. Every
 mutation is recorded in an audit log.
 
 ## Deletion is locked by default (important)

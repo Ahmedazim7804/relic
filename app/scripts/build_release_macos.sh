@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Relic — macOS release build (docs/macos-port.md Phase 6).
 # The mac twin of build_release.ps1: version from pubspec → flutter build →
-# cargo sift/cli → bundle → codesign → notarize → DMG in dist/.
+# cargo cli → bundle → codesign → notarize → DMG in dist/.
 #
 # Usage (run on a Mac, from anywhere):
 #   app/scripts/build_release_macos.sh                       # unsigned dev DMG
@@ -15,8 +15,6 @@
 #   --notary-key <p8> --notary-key-id <id> --notary-issuer <uuid>
 #                            notarize with an App Store Connect API key instead
 #                            of a keychain profile (what CI has — codemagic.yaml)
-#   --ort <path>             libonnxruntime .dylib to bundle beside sift
-#                            (default: fetched from the official onnxruntime release)
 #   --skip-dmg               stop after the signed .app
 #   --skip-voice             build without the Voice worker (a deliberately
 #                            voice-less build; never for a release that offers
@@ -34,7 +32,6 @@ NOTARY_PROFILE=""
 NOTARY_KEY=""
 NOTARY_KEY_ID=""
 NOTARY_ISSUER=""
-ORT_DYLIB=""
 SKIP_DMG=0
 SKIP_VOICE=0
 while [[ $# -gt 0 ]]; do
@@ -44,7 +41,6 @@ while [[ $# -gt 0 ]]; do
     --notary-key) NOTARY_KEY="$2"; shift 2 ;;
     --notary-key-id) NOTARY_KEY_ID="$2"; shift 2 ;;
     --notary-issuer) NOTARY_ISSUER="$2"; shift 2 ;;
-    --ort) ORT_DYLIB="$2"; shift 2 ;;
     --skip-dmg) SKIP_DMG=1; shift ;;
     --skip-voice) SKIP_VOICE=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -56,40 +52,19 @@ VER="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$APP_DI
 [[ -n "$VER" ]] || { echo "could not read version from pubspec.yaml" >&2; exit 1; }
 echo "==> Relic $VER (macOS $(uname -m))"
 
-# --- ONNX Runtime dylib for the sift sidecar (ort api-24 ⇒ 1.24.x)
-ORT_VERSION="1.24.2"
-if [[ -z "$ORT_DYLIB" ]]; then
-  ORT_CACHE="$ROOT/target/ort-osx-arm64-$ORT_VERSION"
-  ORT_DYLIB="$ORT_CACHE/onnxruntime-osx-arm64-$ORT_VERSION/lib/libonnxruntime.$ORT_VERSION.dylib"
-  if [[ ! -f "$ORT_DYLIB" ]]; then
-    echo "==> fetching onnxruntime $ORT_VERSION (osx-arm64)"
-    mkdir -p "$ORT_CACHE"
-    curl -fsSL -o "$ORT_CACHE/ort.tgz" \
-      "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/onnxruntime-osx-arm64-$ORT_VERSION.tgz"
-    tar -xzf "$ORT_CACHE/ort.tgz" -C "$ORT_CACHE"
-  fi
-fi
-[[ -f "$ORT_DYLIB" ]] || { echo "onnxruntime dylib not found: $ORT_DYLIB" >&2; exit 1; }
-
 # --- builds
 APP_BUNDLE="$APP_DIR/build/macos/Build/Products/Release/relic_app.app"
 echo "==> flutter build macos --release"
 (cd "$APP_DIR" && flutter build macos --release)
 [[ -d "$APP_BUNDLE" ]] || { echo "flutter build did not produce $APP_BUNDLE" >&2; exit 1; }
 
-echo "==> cargo build sift + relic-cli (release)"
-(cd "$ROOT" && cargo build --release -p relic-sift --bin sift)
+echo "==> cargo build relic-cli (release)"
 (cd "$ROOT" && cargo build --release -p relic-cli --bin relic)
 
-# --- bundle the sidecar + CLI + runtime inside the .app
-#   sift sits beside the runner executable (SiftSidecar.locate checks
-#   Platform.resolvedExecutable's dir first); the ort dylib beside sift is the
-#   packaged fallback pipeline::init_ort probes before the model cache.
+# --- bundle the CLI inside the .app
 MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
 HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 mkdir -p "$HELPERS_DIR"
-cp "$ROOT/target/release/sift" "$MACOS_DIR/sift"
-cp "$ORT_DYLIB" "$MACOS_DIR/libonnxruntime.dylib"
 cp "$ROOT/target/release/relic" "$HELPERS_DIR/relic"
 
 # --- codesign, inside-out (Developer ID + hardened runtime; ad-hoc for dev —
@@ -137,11 +112,6 @@ if [[ -n "$IDENTITY" ]]; then
   [[ -f "$DEVID_PROFILE" ]] || { echo "missing $DEVID_PROFILE (see docs/macos-port.md Phase 6)" >&2; exit 1; }
   cp "$DEVID_PROFILE" "$APP_BUNDLE/Contents/embedded.provisionprofile"
 fi
-# sift dlopens libonnxruntime — the bundled copy (ours, same signature) or, in
-# preference, the one `sift models download` caches, which is Microsoft's
-# ad-hoc-signed build. Under the hardened runtime, library validation would
-# refuse that one, so the sidecar opts out. Nothing else here loads foreign code.
-SIFT_ENTITLEMENTS="$APP_DIR/macos/Runner/Sift.entitlements"
 echo "==> codesign (${IDENTITY:-ad-hoc})"
 for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
   [[ -d "$fw" ]] || continue
@@ -149,8 +119,6 @@ for fw in "$APP_BUNDLE/Contents/Frameworks"/*.framework; do
   [[ -d "$fw/Versions/A" ]] && target="$fw/Versions/A"
   codesign "${SIGN_ARGS[@]}" "$target"
 done
-codesign "${SIGN_ARGS[@]}" "$MACOS_DIR/libonnxruntime.dylib"
-codesign "${SIGN_ARGS[@]}" --entitlements "$SIFT_ENTITLEMENTS" "$MACOS_DIR/sift"
 codesign "${SIGN_ARGS[@]}" "$HELPERS_DIR/relic"
 codesign "${APP_SIGN_ARGS[@]}" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
@@ -274,9 +242,4 @@ Publish steps (mirrors build_release.ps1):
      platforms block includes:
        "macos": { "url": "https://relic.space/download/macos" }
   3. deploy the website (push to main; .github/workflows/deploy-website.yml)
-
-One-time (first mac release only) — stage the sift runtime on the model mirror
-so 'sift models download' works for mac users:
-  wrangler r2 object put "<model-mirror-bucket>/relic-sift/v1/macos-arm64/libonnxruntime.dylib" \\
-    --file "$ORT_DYLIB"
 EOF

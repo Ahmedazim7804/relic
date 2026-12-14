@@ -1,6 +1,6 @@
 {
     "version": "1.0.33",
-    "description": "End-to-end-encrypted, cross-platform vault for everything you copy. Local-first clipboard history with on-device AI search.",
+    "description": "End-to-end-encrypted, cross-platform vault for everything you copy. Local-first clipboard history with full-text search.",
     "homepage": "https://github.com/RelicSync/relic",
     "license": "AGPL-3.0-only",
     "architecture": {
@@ -10,11 +10,6 @@
         }
     },
     "innosetup": true,
-    "post_install": [
-        "$dups = Get-ChildItem \"$dir\" -Filter 'sift,*.exe' | Sort-Object Name",
-        "if ($dups -and -not (Test-Path \"$dir\\sift.exe\")) { Move-Item $dups[-1].FullName \"$dir\\sift.exe\" }",
-        "Get-ChildItem \"$dir\" -Filter 'sift,*.exe' | Remove-Item -Force"
-    ],
     "shortcuts": [
         [
             "relic_app.exe",

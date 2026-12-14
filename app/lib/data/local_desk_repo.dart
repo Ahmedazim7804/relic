@@ -9,7 +9,6 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:super_clipboard/super_clipboard.dart';
 import 'package:uuid/uuid.dart';
 
-import '../models/copy_context.dart';
 import '../models/relic.dart';
 import '../models/rich_body.dart';
 import '../platform/clipboard_bridge.dart';
@@ -26,32 +25,14 @@ import 'package:relic_crypto/relic_crypto.dart';
 import 'file_types.dart';
 import 'heuristic_tags.dart';
 import 'hotkeys.dart';
-import 'exif_orientation.dart';
 import 'relic_db.dart';
 import 'search_tuning.dart';
 import 'repo.dart';
 import 'secure_key_store.dart';
-import 'sift.dart';
 import 'pull_walk.dart';
 import 'sync_jobs.dart';
 import 'sync_plan.dart';
 import 'sync_socket.dart';
-
-// titleAfterLabel and mergeAiRecord moved to the model when the phone needed
-// them too (it applies AI records without ever running the models). Re-exported
-// so existing callers and tests keep importing them from here.
-export '../models/relic.dart' show mergeAiRecord, titleAfterLabel;
-
-/// Status of the on-device ML (sift) pipeline, for the settings UI.
-enum SiftStatus {
-  unavailable, // no sift binary bundled
-  off, // disabled by the user
-  downloading, // models being fetched (~750 MB)
-  stageA, // enabled, running deterministic Stage-A while models download
-  keywordOnly, // ML ready but the embeddings toggle is off —
-  // search runs keyword+typo (+ tag expansion) only, no stored-vector leg
-  ready, // full ML available
-}
 
 /// User-selectable popup footprint. `mini` shows just the last few items in a
 /// tight window; `standard` gives room to browse a big corpus.
@@ -68,29 +49,6 @@ enum PopupSize {
   static PopupSize byName(String? n) => PopupSize.values.firstWhere(
     (e) => e.name == n,
     orElse: () => PopupSize.small,
-  );
-}
-
-/// How much of the machine the background AI passes may take. Labeling costs
-/// roughly 7.5 core-seconds per item, so on a small machine this is the
-/// difference between background noise and a desktop that feels stalled.
-///
-/// [flag] is passed straight to the sift sidecar, which scales its thread count
-/// to the host and drops below foreground priority for everything but [full].
-/// Defaults to [balanced], which on any 8-core-or-better machine resolves to
-/// exactly the thread count used before this setting existed.
-enum AnalysisSpeed {
-  gentle('Gentle', 'gentle'),
-  balanced('Balanced', 'balanced'),
-  full('Fast', 'fast');
-
-  final String label;
-  final String flag;
-  const AnalysisSpeed(this.label, this.flag);
-
-  static AnalysisSpeed byName(String? n) => AnalysisSpeed.values.firstWhere(
-    (e) => e.name == n,
-    orElse: () => AnalysisSpeed.balanced,
   );
 }
 
@@ -162,58 +120,6 @@ class RetentionLimits {
   });
 }
 
-/// Whether a text item should get the generative labeling pass.
-///
-/// Vault-only by default: a second of generative work is not worth spending on
-/// a clipboard line nobody saved, and the stream is where the volume is.
-/// `describeEverything` opts the whole history in.
-///
-/// Photos don't come through here — they're labeled wherever they live, since
-/// an image with no text is otherwise unfindable.
-@visibleForTesting
-bool shouldLabelText({
-  required bool describeItems,
-  required bool describeEverything,
-  required bool promoted,
-}) => describeItems && (promoted || describeEverything);
-
-/// Whether saving [r] to the vault should re-queue it for the labeling pass.
-///
-/// Labeling is vault-only for text, so an item that was enriched while it was
-/// still in the stream is already sitting at the ML level with no label — and
-/// `needingEnrich` only returns rows *below* that level, so without dropping
-/// `enrich_level` the worker would never look at it again. Photos have always
-/// done this; text was missed when text labeling was turned on.
-///
-/// [bulk] is the "Save everything to Vault" sweep, where text is deliberately
-/// excluded: re-queuing an entire vault is exactly the backfill we chose not to
-/// do, and would be many minutes of generative work nobody asked for. Photos
-/// stay included there because that is how the sweep already behaved and there
-/// are far fewer of them.
-@visibleForTesting
-bool shouldRequeueForLabel(
-  Relic r, {
-  required bool describeItems,
-  required bool bulk,
-}) {
-  if (!r.promoted || !describeItems) return false;
-  // An existing title is the thing labeling would write; don't clobber it. A
-  // photo's placeholder name (its filename, or the first line of its own OCR
-  // text) is not one the user chose, so it does not hold the item back.
-  if (r.kind == Kind.photo) {
-    return isPlaceholderTitle(
-      kind: r.kind,
-      title: r.title,
-      filename: r.filename,
-      content: r.content,
-    );
-  }
-  if (r.title != null && r.title!.trim().isNotEmpty) return false;
-  // Only text goes through the promoted-text label path; `file` relics are
-  // labeled by the image branch or not at all.
-  return !bulk && r.kind == Kind.string;
-}
-
 /// The real desktop store: clipboard captures persisted to a local SQLite
 /// database (incremental writes + FTS5 search + windowed reads), fully usable
 /// offline. E2E Worker sync layers on top.
@@ -230,14 +136,7 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   int _windowSize = kRelicPage;
   int _matchCount = 0;
 
-  // hybrid semantic search
-  // uid → document embeddings (index 0 = whole doc, rest = long-doc chunks)
-  final Map<String, List<Float32List>> _vec = {};
   List<String>? _hybridUids; // active fused ranking, or null for lexical/browse
-  // query-side tag expansion: tag → gloss embedding (same space as the query).
-  final Map<String, Float32List> _tagVec = {};
-  int _tagDim = 0;
-  bool _tagRefreshing = false;
   int _queryGen = 0; // discard stale async refines
 
   String? _lastCaptured; // text dedupe guard
@@ -275,9 +174,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   Uint8List? _mk; // master key, in memory only
   int _cursor = 0;
   int _tombCursor = 0;
-  int _aiCursor = 0; // AI records ride their own timeline; see worker/src/ai.ts
-  bool _aiConverged = false; // the one-time publish of pre-existing AI titles
-  bool _uprightRescanned = false; // the one-time re-read of rotated photos
   Timer? _syncTimer;
   SyncSocket? _syncSocket; // live-sync doorbell; null until first connect
   // "Online" is a verdict, not the fate of the last request. One failed
@@ -449,8 +345,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     };
     for (final row in rows) {
       db.deleteAndQueue(row.uid, _now, queueDelete: false); // local-only
-      _vec.remove(row.uid); // cached embeddings
-      _enrichFails.remove(row.uid); // stale failure counters
     }
     // Blob keys can be shared across rows: only sweep files nothing surviving
     // still points at. One listSync for the lot (see _deleteBlobFilesBulk).
@@ -502,7 +396,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       _cursor = 0;
       _walk = null; // the other account's pages mean nothing here
       _tombCursor = 0;
-      _aiCursor = 0;
       _lastSyncAt = 0;
       _saveCursors();
       _uploaded.clear();
@@ -562,14 +455,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     _mk = mk;
     if (deviceId != null) _deviceId = deviceId;
   }
-
-  /// Test seam for the AI work claim. The thing worth pinning is whether it
-  /// goes to the network at all: an empty batch must make no request, and the
-  /// return value cannot show that (an empty batch yields an empty set either
-  /// way), so only a server watching for the POST can tell.
-  @visibleForTesting
-  Future<Set<String>> debugClaimAiWork(List<Relic> batch, int level) =>
-      _claimAiWork(batch, level);
 
   /// For the QR-pairing + device-registry screens (shared with mobile): the
   /// unlocked master key to deliver, and the current Worker bearer token.
@@ -1098,7 +983,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       for (final row in db.unpromotedBeyond(keep)) {
         _deleteBlobFiles(row.blobKey);
         db.deleteAndQueue(row.uid, _now, queueDelete: false); // local-only
-        _vec.remove(row.uid);
         evicted = true;
       }
     }
@@ -1107,7 +991,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       for (final row in db.unpromotedOlderThan(_now - days * 86400)) {
         _deleteBlobFiles(row.blobKey);
         db.deleteAndQueue(row.uid, _now, queueDelete: false); // local-only
-        _vec.remove(row.uid);
         evicted = true;
       }
     }
@@ -1236,48 +1119,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     notifyListeners();
   }
 
-  // --- on-device ML (sift) ---
-  SiftSidecar? _sift;
-  bool _mlEnrich = true;
-  // Generated titles + topic tags, for photos AND text. ON by default since
-  // the t3 titler (2026-10): a title written from where a copy came from is
-  // the strongest search signal we have (title-only search finds the item at
-  // 0.74 vs 0.40), so every item gets one. It costs a ~666 MB download and
-  // about a second of background work per new item. The pref key stays
-  // `rich_captions`, which is what this was called when it only did images.
-  bool _describeItems = true;
-  // Label the whole stream, not just the vault. On by default with the above;
-  // it only applies to NEW items (nothing re-labels an existing vault).
-  bool _describeEverything = true;
-  // Whether this install has had titles switched on for everything once. Every
-  // older install saved both switches as off, so on the update they are turned
-  // on once (anyone can turn them back off), and never again after.
-  bool _describeAllOn = true;
-  bool _describeTurnedOn = false;
-  // How much CPU the background passes may take. See [AnalysisSpeed].
-  AnalysisSpeed _analysisSpeed = AnalysisSpeed.balanced;
-  // Which generation of retired-model cleanup this install has already run.
-  // Bump [_kPruneGen] whenever relic-sift retires more files; that is what makes
-  // an upgrade re-run the sweep instead of skipping it forever.
-  int _prunedGen = 0;
-  // The embedding model that built this device's stored vectors (sift's
-  // version string, e.g. `embeddinggemma-300m@int8-mrl256`). See
-  // [_noteVectorModel]. Null until the first vector or query embed reports one.
-  String? _vectorModel;
-  String? _tagModel; // model_version of the loaded tag-expansion table
-  static const String legacyVectorModel = 'embeddinggemma-300m@int8-mrl256';
-  // Gen 1: Florence-2 (~246 MB) plus the `dml/` DirectML runtime, both dead
-  // once Qwen3.5 took over labeling.
-  static const int _kPruneGen = 1;
-  // Finer AI knobs under the master `_mlEnrich`. OCR / content tags /
-  // embeddings default on (current behavior).
-  bool _aiOcr = true;
-  bool _aiImageTags = true;
-  bool _aiEmbeddings = true;
-  // Copy context: read the window title, page link and nearby words when
-  // something is copied, keep them on this device only, and use them for the
-  // item's title and search vectors. On by default; secrets never get one.
-  bool _aiContext = true;
   // Personalized ranking: learn from picks (usage frecency, query-pick
   // memory, summon-context prior) and apply the learned factors in search.
   // All signals are local-only; one switch governs both learning and use.
@@ -1305,235 +1146,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   // the desktop shell — the "paste destination" for the context prior.
   // Null on mobile and when the summoner is Relic itself.
   String? _summonApp;
-  Timer? _enrichTimer;
-  bool _enriching = false;
-  // Set when a pass stores a record it owes its peers; the cycle kicks a sync
-  // once the batch is done so the record leaves within seconds.
-  bool _aiRecordsOwed = false;
-  // The model whose already-stored vectors this device has attached to its AI
-  // records (see [_publishExistingVectors]); null until that pass finishes.
-  String? _vecPublishedModel;
-  final Set<String> _vecPublishTried = {}; // this session, so a row that can't take one isn't retried forever
-  /// Uids queued or in flight in the current enrich cycle — drives the per-row
-  /// "Analyzing…" spinner. Empty whenever the worker is idle.
-  Set<String> _analyzing = {};
-
-  @override
-  Set<String> get analyzingUids => _analyzing;
-
-  bool _downloadingModels = false;
-  bool _removingModels = false;
-  String? _modelsDirCache; // resolved `sift models path`, stable per install
-  int _enrichBacklog = 0; // relics below the current enrich target
-  static const int _levelStageA = 1;
-  // v3: bumped from 2 → one-time background re-enrich of the whole corpus, so
-  // existing relics pick up title+note embeddings, bare-fact vectors, chunked
-  // long-doc vectors, and captions-for-all-photos.
-  static const int _levelMl = 3;
-  // v4, photos only: sift now turns a photo upright before reading it. Before
-  // that a phone portrait (sideways pixels plus an EXIF rotate tag) was read on
-  // its side and came back as noise, "S 6A" off a full tax letter. A photo read
-  // by the new sift is stamped 4 so the server lets it replace a level 3 read
-  // on every device. The work queue still selects on [_levelMl], so a peer's
-  // level 3 read of a new photo is never redone; only the photos the one-time
-  // scan in [_rescanRotatedPhotos] finds go back through.
-  static const int _levelUpright = 4;
-
-  /// The level to claim and stamp for [r] when enriching toward [target].
-  static int _stampLevel(Relic r, int target) =>
-      target == _levelMl && r.kind == Kind.photo ? _levelUpright : target;
-
-  bool get mlAvailable => _sift != null;
-  bool get mlEnrich => _mlEnrich;
-  bool get describeItems => _describeItems;
-  bool get describeEverything => _describeEverything;
-  AnalysisSpeed get analysisSpeed => _analysisSpeed;
-  bool get aiOcr => _aiOcr;
-  bool get aiImageTags => _aiImageTags;
-  bool get aiEmbeddings => _aiEmbeddings;
-  bool get aiContext => _aiContext;
-  bool get downloadingModels => _downloadingModels;
-  bool get removingModels => _removingModels;
-  int get enrichBacklog => _enrichBacklog;
-
-  /// Items whose search vector is still to be (re)built: after a new
-  /// embedding model, the whole vault. Items that can never get one are not
-  /// counted. Drives the "updating search" line and banner.
-  int get searchBacklog => _searchBacklog;
-  int _searchBacklog = 0;
-  // Model download backoff (see the enrich cycle).
-  int _downloadFails = 0;
-  DateTime _downloadRetryAt = DateTime.fromMillisecondsSinceEpoch(0);
-
-  Future<String?> _modelsDir() async =>
-      _modelsDirCache ??= await _sift?.modelsPath();
-
-  /// Total bytes of the downloaded model cache (flat model files, the ONNX
-  /// runtime dll(s), and the optional dml/ GPU subdir — a couple dozen files).
-  Future<int> modelsBytes() async {
-    final path = await _modelsDir();
-    if (path == null) return 0;
-    final dir = Directory(path);
-    if (!dir.existsSync()) return 0;
-    var total = 0;
-    try {
-      await for (final e in dir.list(recursive: true, followLinks: false)) {
-        if (e is File) {
-          try {
-            total += await e.length();
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-    return total;
-  }
-
-  /// Files inside the model cache that are USER data, never deleted: custom
-  /// classification rules and a taxonomy override both live in the models dir.
-  static const _modelsKeep = {'user-rules.json', 'taxonomy.json'};
-
-  /// Delete the downloaded ML models to reclaim disk (settings action).
-  /// Only while smart tags is OFF and no download is in flight; they
-  /// re-download automatically if smart tags is turned back on. Returns
-  /// bytes freed (0 when blocked or nothing to delete).
-  Future<int> removeModels() async {
-    final sift = _sift;
-    if (sift == null || _mlEnrich || _downloadingModels || _removingModels) {
-      return 0;
-    }
-    _removingModels = true;
-    notifyListeners();
-    try {
-      final path = await _modelsDir();
-      if (path == null) return 0;
-      final dir = Directory(path);
-      // Never recursive-delete on unexpected stdout: require an absolute,
-      // existing `…/relic-sift/models` path (RELIC_SIFT_HOME may relocate
-      // the parent, so only the trailing `models` is required then).
-      final segs =
-          dir.uri.pathSegments.where((s) => s.isNotEmpty).toList();
-      final ok = dir.isAbsolute &&
-          dir.existsSync() &&
-          segs.isNotEmpty &&
-          segs.last == 'models' &&
-          (Platform.environment.containsKey('RELIC_SIFT_HOME') ||
-              (segs.length >= 2 && segs[segs.length - 2] == 'relic-sift'));
-      if (!ok) return 0;
-      // Search's embed server may still have the ONNX/dll files mapped even
-      // with smart tags off — Windows won't delete a mapped file. Kill it
-      // and give the OS a beat; it restarts lazily and fails soft without
-      // models (search degrades to lexical).
-      sift.dispose();
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-      var freed = 0;
-      for (final e in dir.listSync()) {
-        final name = e.path.split(Platform.pathSeparator).last;
-        if (_modelsKeep.contains(name)) continue;
-        try {
-          if (e is File) {
-            freed += e.lengthSync();
-            e.deleteSync();
-          } else if (e is Directory) {
-            // dml/ GPU runtime
-            for (final f in e.listSync(recursive: true)) {
-              if (f is File) {
-                try {
-                  freed += f.lengthSync();
-                } catch (_) {}
-              }
-            }
-            e.deleteSync(recursive: true);
-          }
-        } catch (_) {
-          // still locked — skip; the size refresh shows the remainder
-        }
-      }
-      await sift.checkModels(); // -> modelsReady false
-      return freed;
-    } finally {
-      _removingModels = false;
-      notifyListeners();
-    }
-  }
-
-  SiftStatus get siftStatus {
-    if (_sift == null) return SiftStatus.unavailable;
-    if (!_mlEnrich) return SiftStatus.off;
-    if (_downloadingModels) return SiftStatus.downloading;
-    if (!_sift!.modelsReady) return SiftStatus.stageA;
-    // Models ready but the stored-vector leg is disabled — search runs
-    // keyword+typo (+ tag expansion) only. An EMPTY vector table with the
-    // toggle on is NOT this state: enrichment is about to fill it.
-    if (!_aiEmbeddings) return SiftStatus.keywordOnly;
-    return SiftStatus.ready;
-  }
-
-  void setMlEnrich(bool on) {
-    _mlEnrich = on;
-    _savePrefs();
-    notifyListeners();
-    if (on) {
-      _startEnrichWorker();
-      _enrichCycle(); // kick immediately
-    } else {
-      _enrichTimer?.cancel();
-    }
-  }
-
-  void setDescribeItems(bool on) {
-    _describeItems = on;
-    // The resident classifier decides at spawn whether to load the labeler at
-    // all, so it has to be restarted to pick this up.
-    _sift?.labelCapable = on;
-    _sift?.stopServer();
-    _savePrefs();
-    notifyListeners();
-  }
-
-  void setDescribeEverything(bool on) {
-    _describeEverything = on;
-    // Only the per-item label decision changes, and that rides in each request
-    // rather than the server's spawn flags — no restart needed.
-    _savePrefs();
-    notifyListeners();
-  }
-
-  void setAnalysisSpeed(AnalysisSpeed s) {
-    _analysisSpeed = s;
-    // Threads are fixed when a session is built and priority is process-wide,
-    // so the resident classifier has to be restarted to adopt this.
-    _sift?.speed = s.flag;
-    _sift?.stopServer();
-    _savePrefs();
-    notifyListeners();
-  }
-
-  void setAiOcr(bool on) {
-    _aiOcr = on;
-    _savePrefs();
-    notifyListeners();
-  }
-
-  void setAiImageTags(bool on) {
-    _aiImageTags = on;
-    _savePrefs();
-    notifyListeners();
-  }
-
-  void setAiEmbeddings(bool on) {
-    _aiEmbeddings = on;
-    _savePrefs();
-    notifyListeners();
-  }
-
-  /// Turning copy context off also forgets every context already stored.
-  void setAiContext(bool on) {
-    _aiContext = on;
-    if (!on) _db?.clearCopyContext();
-    _savePrefs();
-    notifyListeners();
-  }
-
   bool get personalRank => _personalRank;
   void setPersonalRank(bool on) {
     _personalRank = on;
@@ -1687,26 +1299,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
         // ('mini_picker' was retired: which picker opens is decided by what
         // summoned it, not by a preference. Old files keep the key; it is
         // ignored and drops out on the next save.)
-        _mlEnrich = j['ml_enrich'] as bool? ?? true;
-        _describeItems = j['rich_captions'] as bool? ?? true;
-        _describeEverything = j['describe_everything'] as bool? ?? true;
-        _describeAllOn = j['describe_all_on'] as bool? ?? false;
-        if (!_describeAllOn) {
-          _describeItems = true;
-          _describeEverything = true;
-          _describeAllOn = true;
-          _describeTurnedOn = true; // saved once load finishes
-        }
-        _analysisSpeed = AnalysisSpeed.byName(j['analysis_speed'] as String?);
-        _prunedGen = j['models_pruned_gen'] as int? ?? 0;
-        _vecPublishedModel = j['vec_published_model'] as String?;
-        _vectorModel = j['vector_model'] as String?;
-        _aiConverged = j['ai_records_converged'] as bool? ?? false;
-        _uprightRescanned = j['upright_rescan_done'] as bool? ?? false;
-        _aiOcr = j['ai_ocr'] as bool? ?? true;
-        _aiImageTags = j['ai_image_tags'] as bool? ?? true;
-        _aiEmbeddings = j['ai_embeddings'] as bool? ?? true;
-        _aiContext = j['ai_context'] as bool? ?? true;
         _personalRank = j['personal_rank'] as bool? ?? true;
         _multiCombine = j['feature_multi_combine'] as bool? ?? false;
         _snippets = j['feature_snippets'] as bool? ?? false;
@@ -1813,20 +1405,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       _prefsFile.writeAsStringSync(
         jsonEncode({
           'popup_size': _popupSize.name,
-          'ml_enrich': _mlEnrich,
-          'rich_captions': _describeItems,
-          'describe_everything': _describeEverything,
-          'describe_all_on': _describeAllOn,
-          'analysis_speed': _analysisSpeed.name,
-          'models_pruned_gen': _prunedGen,
-          'vec_published_model': _vecPublishedModel,
-          if (_vectorModel != null) 'vector_model': _vectorModel,
-          'ai_records_converged': _aiConverged,
-          'upright_rescan_done': _uprightRescanned,
-          'ai_ocr': _aiOcr,
-          'ai_image_tags': _aiImageTags,
-          'ai_embeddings': _aiEmbeddings,
-          'ai_context': _aiContext,
           'personal_rank': _personalRank,
           'feature_multi_combine': _multiCombine,
           'feature_snippets': _snippets,
@@ -1904,10 +1482,8 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     _disposed = true;
     _syncTimer?.cancel();
     _clearFailureStreak();
-    _enrichTimer?.cancel();
     _secretClearTimer?.cancel();
     _backupTimer?.cancel();
-    _sift?.dispose();
     _db?.dispose();
     super.dispose();
   }
@@ -1915,7 +1491,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   @override
   Future<void> load() async {
     _loadPrefs();
-    if (_describeTurnedOn) _savePrefs();
     searchTuning.load(File(_p('search_tuning.json')));
     if (searchTuning.enabled) searchTuning.addListener(_retune);
     // Cache the running version once for the X-Relic-App-Version header (and
@@ -1963,26 +1538,9 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     _migrateLegacyJson(db);
     _migrateLegacyHoldback(db);
     _refreshHeldCount();
-    for (final v in db.allVectors()) {
-      (_vec[v.uid] ??= []).add(v.vec); // rows arrive ordered by (uid, chunk)
-    }
     _refreshWindow();
-    _sift = SiftSidecar.locate();
-    // Prefs are read before the sidecar is located, so seed it here.
-    _sift?.labelCapable = _describeItems;
-    _sift?.speed = _analysisSpeed.flag;
-    unawaited(_pruneRetiredModels());
-    if (_mlEnrich && _sift != null) {
-      _startEnrichWorker();
-      // Load the embed model before the first search. Its answer names the
-      // model, which is what stored vectors must match ([_noteVectorModel]).
-      unawaited(
-        _sift!.warmUp().then((_) => _noteVectorModel(_sift?.embedModel)),
-      );
-      unawaited(_loadTagVectors()); // tag-expansion table (cached on disk)
-    }
-    // ML-independent: extract text from any backlog documents so they're
-    // searchable by content even with smart-tags off. New captures self-extract.
+    // Extract text from any backlog documents so they're
+    // searchable by content. New captures self-extract.
     Future.delayed(const Duration(seconds: 3), _backlogExtractPass);
     // Weekly local backup: check shortly after start, then every 12 h since
     // the tray app can run for weeks without a relaunch.
@@ -2047,19 +1605,18 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     notifyListeners();
 
     // Hybrid refine: for real searches (not browse, not tag:-filtered), fuse
-    // lexical + trigram (+ semantic when sift is available) via RRF. Async —
+    // lexical + trigram via RRF. Async —
     // the lexical results above show immediately; this refines them when the
-    // fused ranking lands. Runs even without the ML sidecar: the trigram leg
-    // (substring/typo recall) is pure SQLite and needs no models. A forced
+    // fused ranking lands. A forced
     // by-date sort skips ranking entirely, and ANY tag: clause (not just a
     // leading one) skips it — the hybrid legs don't parse tag: filters, so
     // refining would silently drop the filter the lexical view applied.
     final s = search.trim();
     // One character: lexical already covers it. Two characters still rank
     // (the name leg and the personal factors are what make "gi" find the
-    // GitHub link you keep using); [_hybridRanked] skips the fuzzy and
-    // semantic legs below three. Negated queries ("invoice -stripe") skip the
-    // refine: the trigram/semantic legs don't understand NOT and would
+    // GitHub link you keep using); [_hybridRanked] skips the fuzzy
+    // leg below three. Negated queries ("invoice -stripe") skip the
+    // refine: the trigram leg doesn't understand NOT and would
     // resurrect the excluded items.
     if (sort != SortMode.relevance ||
         s.length < 2 ||
@@ -2134,47 +1691,12 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     }
   }
 
-  // Query-side tag-expansion gate. Fire a tag only when the query is clearly
-  // near it — an absolute cosine floor plus a spread from the TOP tag, so two
-  // genuinely co-relevant sibling tags ("phone" + "number") can both fire
-  // instead of vetoing each other.
-  static const double _tagSpread = 0.06; // max distance below the best tag
-  static const int _tagMaxFire = 2; // at most this many tags per query
+ // at most this many tags per query
   static const int _tagCap = 50; // uids per fired tag (recency-ordered)
   static const int _nameCap = 50; // uids from the name leg
-  static const double _tagWeight = 0.4; // RRF influence of the tag leg
+ // RRF influence of the tag leg
   static const double _ftsWeight = 2.0; // RRF influence of the lexical leg
   static const double _recencyWeight = 0.5; // RRF influence of the recency leg
-  // Cosine floors per embedding model, because every model spreads its scores
-  // differently (BGE runs a higher, narrower band than Gemma).
-  //   sem: min cosine for a document to count as a semantic candidate at all.
-  //        Without it, top-K returns the "150 least-distant relics" for ANY
-  //        query. Gemma, calibrated 2026-07: relevant query→doc cosines
-  //        measured 0.40–0.74, garbage ≤ 0.37, so 0.38 separates them.
-  //   tag: min cosine for a query to fire a tag in tag expansion.
-  // A new model needs its own row, measured on the eval set, before it ships.
-  // test/model_floors_test.dart fails if the model relic-sift prefers has none.
-  //   ft2 (the copy-and-search fine-tune, 2026-10): set to let through the
-  //        same share of unrelated vault items as Gemma's floors (2.4% of
-  //        query/item pairs; a tag fires on 45% of queries), measured by
-  //        relic-sift-next/ft/calibrate_floors.py. It spreads scores wider,
-  //        unrelated items near 0, so the same strictness sits much lower and
-  //        keeps 87% of true matches where Gemma kept 55%.
-  static const Map<String, ({double sem, double tag})> modelFloors = {
-    'embeddinggemma-300m@int8-mrl256': (sem: 0.38, tag: 0.40),
-    'embeddinggemma-300m-ft2@int8-mrl256': (sem: 0.22, tag: 0.23),
-  };
-  static const ({double sem, double tag}) _fallbackFloors = (sem: 0.38, tag: 0.40);
-
-  /// The floors for [model], or the Gemma values for a model with no row.
-  static ({double sem, double tag}) floorsFor(String? model) =>
-      modelFloors[model] ?? _fallbackFloors;
-
-  double get _semFloor =>
-      searchTuning.value('semFloor', floorsFor(_vectorModel).sem);
-  double get _tagFloor =>
-      searchTuning.value('tagFloor', floorsFor(_vectorModel).tag);
-
   /// Live ranking overrides (dev only, `RELIC_SEARCH_TUNING=1`). Every knob
   /// falls back to the shipped value above, so with tuning off this is inert.
   final SearchTuning searchTuning = SearchTuning();
@@ -2184,21 +1706,13 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   Map<String, double> get searchTuningShipped => {
         'fts': _ftsWeight,
         'tri': 1.0,
-        'sem': 1.0,
-        'tag': _tagWeight,
         'tagIntent': RelicDb.kTagIntentWeight,
         'recency': _recencyWeight,
         'kept': RelicDb.kKeptBoostFactor,
-        'semFloor': floorsFor(_vectorModel).sem,
-        'tagFloor': floorsFor(_vectorModel).tag,
-        'tagSpread': _tagSpread,
         'name': RelicDb.kNameWeight,
         'nameBoost': 1.0,
         'rrfK': 60,
       };
-
-  /// The embedding model behind the stored vectors (for the tuning panel).
-  String? get vectorModel => _vectorModel;
 
   /// Re-rank the active search after a tuning change.
   void _retune() {
@@ -2206,25 +1720,21 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     unawaited(setQuery(_query, _scope,
         sort: _sort, createdAfter: _createdAfter, createdBefore: _createdBefore));
   }
-  static const int _pool = 150; // fts/semantic candidate pool
+  static const int _pool = 150; // fts candidate pool
   static const int _triPool = 50; // trigram pool (recall leg — keep it tight)
 
-  /// Fuse FTS (lexical), trigram (substring/typo), vector (semantic),
-  /// tag-expansion (semantic→tag), and tag-intent (query term literally names
+  /// Fuse FTS (lexical), trigram (substring/typo), and tag-intent (query term literally names
   /// a tag) candidate lists with weighted Reciprocal Rank
-  /// Fusion — robust to typos, partial words, paraphrase, and conceptual tag
-  /// queries. The lexical leg carries double weight, so an exact/concise match
-  /// stays on top, but a strong semantic/typo hit can interleave above the long
+  /// Fusion — robust to typos and partial words. The lexical leg carries double weight, so an exact/concise match
+  /// stays on top, but a strong typo hit can interleave above the long
   /// tail of weak keyword matches — and a uid found by SEVERAL legs sums their
-  /// contributions (agreement boost). Works without sift: the semantic legs are
-  /// simply empty. Returns the ranked uid list, or null if empty.
+  /// contributions (agreement boost). Returns the ranked uid list, or null if empty.
   Future<List<String>?> _hybridRanked(String s, {bool broad = false}) async {
     final db = _db;
     if (db == null) return null;
     // Snapshot the query context: a concurrent setQuery mutates these fields
     // mid-await, and the legs must all use ONE consistent view (the gen guard
     // discards the result anyway, but the function shouldn't mix scopes).
-    final sift = _sift;
     final scope = _scope;
     final createdAfter = _createdAfter;
     final createdBefore = _createdBefore;
@@ -2236,38 +1746,18 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     final tri = db.trigramCandidates(s, scope, fts.isEmpty ? _triPool : 15,
         createdAfter: createdAfter, createdBefore: createdBefore);
     // Items that ARE the type a query term names ("link" → the url tag),
-    // filtered by the residual terms — see tagIntentCandidates. Lexical, so
-    // it works without sift.
+    // filtered by the residual terms — see tagIntentCandidates.
     final tagIntent = db.tagIntentCandidates(s, scope, _tagCap,
         createdAfter: createdAfter, createdBefore: createdBefore);
-    // The query embedding powers BOTH the semantic leg and tag expansion, so
-    // it needs only sift (tag expansion works before any doc vector exists).
-    // Below three characters a query embedding is noise, not meaning.
-    final qv = sift == null || s.length < 3 ? null : await sift.embedQuery(s);
     // Items NAMED with every query term (see nameCandidates).
     final named = db.nameCandidates(s, scope, _nameCap,
         createdAfter: createdAfter, createdBefore: createdBefore);
-    // FTS/trigram are scope- and date-filtered in SQL; the semantic legs are
-    // not — restrict them here (vault BEFORE top-K, so a strong vault match
-    // isn't truncated away by unpromoted neighbors). The stored-vector leg
-    // honors the embeddings toggle so behavior matches the settings status.
-    var sem = (qv == null || !_aiEmbeddings)
-        ? const <String>[]
-        : _cosineTopK(qv, _pool,
-            allow: scope == Scope.vault ? db.promotedUids() : null);
-    var tagExp = qv == null
-        ? const <String>[]
-        : _tagExpansion(qv, db, vaultOnly: scope == Scope.vault);
-    if (createdAfter != null || createdBefore != null) {
-      sem = db.filterByDate(sem, createdAfter, createdBefore);
-      tagExp = db.filterByDate(tagExp, createdAfter, createdBefore);
-    }
     // Mild recency prior: clipboard queries skew "the recent one" — rank the
     // candidate union newest-first as a low-weight fifth leg, so two
     // similarly-relevant items order recent-first without letting recency
     // outvote actual relevance.
     final union =
-        <String>{...fts, ...tri, ...sem, ...tagExp, ...tagIntent, ...named}
+        <String>{...fts, ...tri, ...tagIntent, ...named}
             .toList();
     final recency = db.byRecency(union);
     // Kept items win near-ties against clipboard noise via the score factor
@@ -2286,13 +1776,11 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       factors[u] = (factors[u] ?? 1.0) * boosted;
     });
     var ranked = RelicDb.rrfFuse(
-      [fts, tri, sem, tagExp, tagIntent, recency, named],
+      [fts, tri, tagIntent, recency, named],
       k: t.value('rrfK', 60).round(),
       weights: [
         t.value('fts', _ftsWeight),
         t.value('tri', 1.0),
-        t.value('sem', 1.0),
-        t.value('tag', _tagWeight),
         t.value('tagIntent', RelicDb.kTagIntentWeight),
         t.value('recency', _recencyWeight),
         t.value('name', RelicDb.kNameWeight),
@@ -2356,269 +1844,7 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
   static String _triggerNorm(String s) =>
       s.trim().toLowerCase().replaceFirst(RegExp(r'^[^a-z0-9]+'), '');
 
-  /// Candidate uids from tags the query *semantically* matches (not just
-  /// lexically). Cosine the query against the tag-gloss table; every tag that
-  /// clears the absolute floor AND sits within [_tagSpread] of the best tag
-  /// fires (capped at [_tagMaxFire]); their recent items are collected
-  /// (scope-filtered, capped). Empty unless a tag clearly fires — so normal
-  /// content queries are unchanged.
-  List<String> _tagExpansion(List<double> qv, RelicDb db,
-      {required bool vaultOnly}) {
-    if (_tagVec.isEmpty || _tagDim != qv.length) {
-      // A nonzero-but-mismatched dim means the embed model changed under a
-      // stale cache — rebuild it once (the next search will use it).
-      if (_tagDim != 0 && _tagDim != qv.length && !_tagRefreshing) {
-        _tagRefreshing = true;
-        unawaited(_refreshTagVectors().whenComplete(() => _tagRefreshing = false));
-      }
-      return const []; // not ready / dim mismatch
-    }
-    final scored = <MapEntry<String, double>>[];
-    for (final e in _tagVec.entries) {
-      var dot = 0.0;
-      final v = e.value;
-      for (var i = 0; i < v.length; i++) {
-        dot += qv[i] * v[i];
-      }
-      scored.add(MapEntry(e.key, dot));
-    }
-    scored.sort((a, b) {
-      final c = b.value.compareTo(a.value);
-      return c != 0 ? c : a.key.compareTo(b.key);
-    });
-    if (scored.isEmpty || scored.first.value < _tagFloor) return const [];
-    final top = scored.first.value;
-    final out = <String>[];
-    final seen = <String>{};
-    for (var i = 0; i < scored.length && i < _tagMaxFire; i++) {
-      final c = scored[i].value;
-      if (c < _tagFloor || (top - c) > searchTuning.value('tagSpread', _tagSpread)) {
-        break; // sorted desc
-      }
-      for (final uid in db.uidsWithTag(scored[i].key,
-          vaultOnly: vaultOnly, limit: _tagCap)) {
-        if (seen.add(uid)) out.add(uid);
-      }
-    }
-    return out;
-  }
-
   // --- open-vocabulary tag bounding ----------------------------------------
-
-  /// A tag must be emitted this many times before it becomes a visible chip.
-  /// Mirrors `tag_vocab::DEFAULT_MIN_COUNT`; measured at 119 facets / 94% item
-  /// coverage on a real vault, down from 327 tags of which 65% appeared once.
-  static const int kTagMinCount = 2;
-
-  /// Reconcile once every this many bounded batches. Online absorption assigns
-  /// representatives in arrival order, which drifts from the frequency-ordered
-  /// grouping; reconcile re-derives it. Not every batch, because it rewrites
-  /// every affected relic and reindexes FTS.
-  static const int kReconcileEvery = 200;
-
-  int _boundBatches = 0;
-  Set<String> _provisionalTags = const {};
-
-  @override
-  Set<String> get provisionalTags => _provisionalTags;
-
-  /// Snap one item's open-vocabulary tags onto the corpus vocabulary and record
-  /// the emissions. Returns the canonical forms to store on the relic.
-  ///
-  /// Returns the tags unchanged if the sidecar is unavailable: an unbounded tag
-  /// is worse than a bounded one but much better than a dropped one, and the
-  /// next reconcile folds it in anyway.
-  Future<List<String>> _boundLabelTags(RelicDb db, List<String> emitted) async {
-    if (emitted.isEmpty) return const [];
-    final sift = _sift;
-    if (sift == null) return emitted;
-    final res = await sift.boundTags(
-      vocabulary: [for (final r in db.tagVocabReps()) r.toJson()],
-      emitted: emitted,
-    );
-    if (res == null) return emitted;
-    db.recordTagEmissions(emitted, res.mapping, res.vectors);
-    _provisionalTags = db.provisionalTags(kTagMinCount);
-
-    if (++_boundBatches % kReconcileEvery == 0) {
-      unawaited(_reconcileTagVocab(db));
-    }
-    final out = <String>[];
-    for (final t in emitted) {
-      final canonical = res.mapping[t] ?? t;
-      if (!out.contains(canonical)) out.add(canonical);
-    }
-    return out;
-  }
-
-  /// Re-derive the whole tag grouping in frequency order and rewrite the relics
-  /// that used a representative which moved.
-  ///
-  /// Passes **every** row, aliases included — given representatives only this
-  /// is a no-op by construction, since a representative exists precisely
-  /// because nothing was near it (relic-sift/src/tag_vocab.rs).
-  Future<void> _reconcileTagVocab(RelicDb db) async {
-    final sift = _sift;
-    if (sift == null) return;
-    final rows = db.tagVocabAll();
-    if (rows.isEmpty) return;
-    final res = await sift.boundTags(
-      vocabulary: [for (final r in rows) r.toJson()],
-      reconcile: true,
-    );
-    if (res == null) return;
-    final touched = db.applyTagReconcile(res.mapping);
-    _provisionalTags = db.provisionalTags(kTagMinCount);
-    if (touched > 0) notifyListeners();
-  }
-
-  /// Delete model files a previous version of Relic downloaded that this one
-  /// can never load. Upgrading otherwise leaves ~246 MB of Florence-2 sitting in
-  /// the cache forever, since nothing references those files any more.
-  ///
-  /// Runs once per [_kPruneGen], independent of whether ML is switched on — the
-  /// files are dead either way, and someone who turned ML off is exactly the
-  /// person who wants the disk back. Only the safe set is swept; the wider
-  /// `--deep` pass drops working fallbacks, so that stays a manual choice.
-  Future<void> _pruneRetiredModels() async {
-    if (_prunedGen >= _kPruneGen) return;
-    final sift = _sift;
-    if (sift == null) return; // no sidecar yet — try again next launch
-    final freed = await sift.pruneModels();
-    // Record the generation even when nothing was freed: a clean install has
-    // nothing to sweep and should not re-check on every launch forever.
-    _prunedGen = _kPruneGen;
-    _savePrefs();
-    if (freed > 0) {
-      debugPrint('pruned ${(freed / 1e6).toStringAsFixed(1)} MB of retired models');
-    }
-  }
-
-  /// Record which embedding model produced the latest vector or query.
-  ///
-  /// A stored vector is only comparable with a query embedded by the same
-  /// model: two models put the same text in unrelated places, often at the
-  /// same dimension, so nothing else would notice a swap. Search would quietly
-  /// rank garbage until every item happened to be re-embedded.
-  ///
-  /// A vault with vectors but no recorded model was built by
-  /// [legacyVectorModel], the only text model shipped before this check
-  /// existed, so this works even if the check and a model swap arrive in the
-  /// same release. An empty vault simply adopts whatever model it first sees.
-  /// After that, a different model drops every stored vector, and
-  /// [_backfillVectors] rebuilds the index in the new space without re-running
-  /// OCR or the labeler. The tag-expansion table is rebuilt too. The model can
-  /// only change between runs (it ships inside the sift binary), so nothing
-  /// embedded this session is from the old one.
-  void _noteVectorModel(String? model) {
-    if (model == null || model.isEmpty) return;
-    if (model != _vectorModel) {
-      final previous = _vectorModel ?? (_vec.isNotEmpty ? legacyVectorModel : null);
-      _vectorModel = model;
-      _savePrefs();
-      if (previous != null && previous != model) {
-        _db?.clearVectors();
-        _vec.clear();
-        _embedSkip.clear();
-        debugPrint('embedding model changed ($previous -> $model): rebuilding vectors');
-        notifyListeners();
-      }
-    }
-    if (_tagModel != null && _tagModel != model && !_tagRefreshing) {
-      _tagRefreshing = true;
-      unawaited(_refreshTagVectors().whenComplete(() => _tagRefreshing = false));
-    }
-  }
-
-  @visibleForTesting
-  void debugNoteVectorModel(String? model) => _noteVectorModel(model);
-
-  @visibleForTesting
-  String? get debugVectorModel => _vectorModel;
-
-  /// A test binary can't find the sidecar beside itself, so the search eval
-  /// hands it one to embed queries with.
-  @visibleForTesting
-  set debugSift(SiftSidecar? s) => _sift = s;
-
-  @visibleForTesting
-  CopyContext? debugCopyContextOf(String uid) => _db?.copyContextOf(uid);
-
-  @visibleForTesting
-  bool debugPublishExistingVectors(int limit) =>
-      _db != null && _publishExistingVectors(_db!, limit);
-
-  @visibleForTesting
-  String? get debugVecPublishedModel => _vecPublishedModel;
-
-  @visibleForTesting
-  int get debugVectorCount => _vec.length;
-
-  /// Load the tag-expansion table from the on-disk cache, refreshing it from the
-  /// sift binary when the cache is missing or unreadable.
-  Future<void> _loadTagVectors() async {
-    final f = File(_p('tag_vectors.json'));
-    try {
-      if (f.existsSync()) {
-        _parseTagVectors(jsonDecode(f.readAsStringSync()) as Map<String, dynamic>);
-        // A table built by another model is a different space even at the
-        // same dimension, so the dim check in [_tagExpansion] can't catch it.
-        final stale = _vectorModel != null && _tagModel != _vectorModel;
-        if (_tagVec.isNotEmpty && !stale) return;
-      }
-    } catch (_) {/* fall through to refresh */}
-    await _refreshTagVectors();
-  }
-
-  /// Recompute the tag-expansion table via `sift tags vectors` and cache it.
-  Future<void> _refreshTagVectors() async {
-    final sift = _sift;
-    if (sift == null) return;
-    final m = await sift.tagVectors();
-    if (m == null) return;
-    try {
-      File(_p('tag_vectors.json')).writeAsStringSync(jsonEncode(m));
-    } catch (_) {/* cache is best-effort */}
-    _parseTagVectors(m);
-  }
-
-  void _parseTagVectors(Map<String, dynamic> m) {
-    _tagVec.clear();
-    _tagModel = m['model_version'] as String?;
-    _tagDim = (m['dim'] as num?)?.toInt() ?? 0;
-    for (final t in (m['tags'] as List? ?? const [])) {
-      final tag = t['tag'] as String?;
-      final vec = (t['vec'] as List?)?.map((x) => (x as num).toDouble()).toList();
-      if (tag != null && vec != null) _tagVec[tag] = Float32List.fromList(vec);
-    }
-  }
-
-  /// Top-k uids by cosine similarity to [q], best-chunk-wins for multi-chunk
-  /// documents. Stored vectors and the query are both L2-normalized, so cosine
-  /// == dot product. Scores below [_semFloor] are dropped entirely, and
-  /// [allow] (when given) restricts candidates before the top-K cut. Ties
-  /// break on uid so the ranking is stable across refreshes.
-  List<String> _cosineTopK(List<double> q, int k, {Set<String>? allow}) {
-    final scored = <MapEntry<String, double>>[];
-    for (final e in _vec.entries) {
-      if (allow != null && !allow.contains(e.key)) continue;
-      var best = -1.0;
-      for (final v in e.value) {
-        if (v.length != q.length) continue;
-        var dot = 0.0;
-        for (var i = 0; i < v.length; i++) {
-          dot += q[i] * v[i];
-        }
-        if (dot > best) best = dot;
-      }
-      if (best >= _semFloor) scored.add(MapEntry(e.key, best));
-    }
-    scored.sort((a, b) {
-      final c = b.value.compareTo(a.value);
-      return c != 0 ? c : a.key.compareTo(b.key);
-    });
-    return [for (final e in scored.take(k)) e.key];
-  }
 
   @override
   SyncState get sync {
@@ -2754,7 +1980,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     String? sourceApp,
     String? html,
     Uint8List? rtf,
-    CopyContext? context,
   }) {
     final t = text.trimRight();
     if (t.trim().isEmpty) return false;
@@ -2787,9 +2012,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
         db.recordUse(existing, _now); // a re-copy is a use (frecency)
       }
       final touched = db.getByUid(existing);
-      if (touched != null && !touched.isSecret && db.copyContextOf(existing) == null) {
-        _keepContext(db, existing, context);
-      }
       _refreshWindow();
       notifyListeners();
       if (touched != null) _kickSync();
@@ -2820,30 +2042,11 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       rich: keep,
     );
     db.upsert(r, queuePush: syncEnabled);
-    if (!r.isSecret) _keepContext(db, r.uid, context);
     _enforceRetention();
     _refreshWindow();
     notifyListeners();
     _kickSync();
     return true;
-  }
-
-  /// Store where [uid] was copied from, when the setting allows. Device-only
-  /// (see RelicDb.setCopyContext); callers never pass one for a secret.
-  void _keepContext(RelicDb db, String uid, CopyContext? context) {
-    if (!_aiContext || context == null || context.isEmpty) return;
-    db.setCopyContext(uid, context.trimmed(), _now);
-  }
-
-  /// The stored copy context for [r], if it may be used: the setting is on,
-  /// the item is text and is not (or has not since become) a secret.
-  CopyContext? _contextFor(RelicDb db, Relic r) {
-    if (!_aiContext || r.kind != Kind.string) return null;
-    if (r.isSecret) {
-      db.deleteCopyContext(r.uid);
-      return null;
-    }
-    return db.copyContextOf(r.uid);
   }
 
   /// Create a relic by hand (the "+" composer): a text body, optional title,
@@ -3312,10 +2515,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
 
   // --- document text extraction (ML-independent; SPEC §17 "text extraction") ---
 
-  /// sift's coarse file-category tags, suppressed for file relics in favor of
-  /// the friendlier extension chips (e.g. "3D"/"Blender" instead of "archive").
-  static const _genericFileTags = {'file', 'archive', 'binary'};
-
   bool _extracting = false;
   static const _plainTextExts = {
     'txt',
@@ -3331,62 +2530,29 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     'ini',
     'toml',
   };
-  static const _richDocExts = {
-    'pdf',
-    'doc',
-    'docx',
-    'xls',
-    'xlsx',
-    'ppt',
-    'pptx',
-    'htm',
-    'html',
-  };
 
-  /// Document type for a file relic, by extension then MIME. Null = not a
-  /// document we extract text from (binaries, archives, media…).
-  static String? _docExt(String? filename, String? mime) {
+  /// Whether a file relic is plain text we can index, by extension then MIME.
+  static bool _isPlainTextDoc(String? filename, String? mime) {
     final name = (filename ?? '').toLowerCase();
     final dot = name.lastIndexOf('.');
     final ext = dot >= 0 ? name.substring(dot + 1) : '';
-    if (_plainTextExts.contains(ext) || _richDocExts.contains(ext)) return ext;
+    if (_plainTextExts.contains(ext)) return true;
     final m = (mime ?? '').toLowerCase();
-    if (m.startsWith('text/') || m.contains('json') || m.contains('xml')) {
-      return 'txt';
-    }
-    if (m.contains('pdf')) return 'pdf';
-    if (m.contains('wordprocessing') || m.endsWith('msword')) return 'docx';
-    if (m.contains('spreadsheet') || m.contains('excel')) return 'xlsx';
-    if (m.contains('presentation') || m.contains('powerpoint')) return 'pptx';
-    if (m.contains('html')) return 'html';
-    return null;
+    return m.startsWith('text/') || m.contains('json') || m.contains('xml');
   }
 
-  /// Extract a document file's text into `content` so it's searchable — plain
-  /// text decoded directly, richer formats (PDF/Office/HTML) via the sift
-  /// sidecar in `--no-ml` mode (pure-Rust, no model download). Idempotent: skips
-  /// files that already have text. Runs regardless of the ML-enrich toggle.
+  /// Put a plain-text file's text into `content` so it's searchable.
+  /// Idempotent: skips files that already have text.
   Future<void> _extractDocText(Relic r) async {
     if (r.kind != Kind.file) return;
-    final ext = _docExt(r.filename, r.mime);
-    if (ext == null) return;
+    if (!_isPlainTextDoc(r.filename, r.mime)) return;
     final path = _blobPathIfExists(r.blobKey);
     if (path == null) return;
 
     String? text;
-    if (_plainTextExts.contains(ext)) {
-      try {
-        text = utf8.decode(
-          await File(path).readAsBytes(),
-          allowMalformed: true,
-        );
-      } catch (_) {}
-    } else {
-      final sift = _sift;
-      if (sift == null) return;
-      final res = await sift.classifyPath(path, ml: false, kind: 'file');
-      text = res?.extractedText;
-    }
+    try {
+      text = utf8.decode(await File(path).readAsBytes(), allowMalformed: true);
+    } catch (_) {}
     text = text?.trim();
     if (text == null || text.isEmpty) return;
     if (text.length > 100000) text = '${text.substring(0, 100000)}…';
@@ -3430,41 +2596,25 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
 
   /// Extract text from a relic's document ATTACHMENTS into the local-only
   /// `attachment_text` column (indexed into the FTS body), so a note is
-  /// findable by what its bundled files SAY, not just their filenames. Plain
-  /// text decodes directly; PDF/Office/HTML go through the sift sidecar in
-  /// --no-ml mode (pure Rust, no models). Leaves the relic unmarked when a
-  /// needed input isn't available yet (bundle not local, sift missing) so the
-  /// backlog pass retries later.
+  /// findable by what its plain-text files SAY, not just their filenames. Leaves
+  /// the relic unmarked when the bundle is not local yet, so the backlog pass
+  /// retries later.
   Future<void> _extractAttachmentText(Relic r) async {
     final db = _db;
     if (db == null || r.attachments.isEmpty) return;
     final parts = <String>[];
     var blocked = false; // something extractable couldn't be processed yet
     for (final a in r.attachments) {
-      final ext = _docExt(a.name, a.mime);
-      if (ext == null) continue; // not a document (image etc.)
+      if (!_isPlainTextDoc(a.name, a.mime)) continue;
       final path = attachmentPath(r, a.id); // unpacks the bundle lazily
       if (path == null) {
         blocked = true; // bundle bytes not local yet
         continue;
       }
       String? text;
-      if (_plainTextExts.contains(ext)) {
-        try {
-          text = utf8.decode(
-            await File(path).readAsBytes(),
-            allowMalformed: true,
-          );
-        } catch (_) {}
-      } else {
-        final sift = _sift;
-        if (sift == null) {
-          blocked = true; // rich doc needs the sidecar → retry when bundled
-          continue;
-        }
-        final res = await sift.classifyPath(path, ml: false, kind: 'file');
-        text = res?.extractedText;
-      }
+      try {
+        text = utf8.decode(await File(path).readAsBytes(), allowMalformed: true);
+      } catch (_) {}
       text = text?.trim();
       if (text == null || text.isEmpty) continue;
       if (text.length > 50000) text = '${text.substring(0, 50000)}…';
@@ -3478,48 +2628,10 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     // from the OLD bytes — drop it and let the backlog pass re-read.
     if (cur.blobKey != r.blobKey) return;
     db.setAttachmentText(r.uid, joined); // '' marks "done, nothing to index"
-    _publishAttachmentText(db, r.uid, joined);
     if (joined.isNotEmpty) {
       _refreshWindow();
       notifyListeners();
     }
-  }
-
-  /// Share what an attachment said, so the devices that cannot read it still
-  /// find the note by it.
-  ///
-  /// Extraction needs no models, but it does need the attachment bytes, and
-  /// blobs download lazily: a desktop that never opened this note has nothing
-  /// to extract from, and a phone has no extractor at all. Both of them would
-  /// otherwise have a note that is findable only by its filename.
-  ///
-  /// Amends this device's existing record where there is one, so the caption
-  /// and tags the models produced are not replaced by a record carrying only
-  /// attachment text. Where there is none, the record is created at the item's
-  /// CURRENT enrich level — never at the ML level — because the level is what
-  /// tells peers the generative work is finished, and this pass ran no models.
-  void _publishAttachmentText(RelicDb db, String uid, String text) {
-    if (!syncEnabled || _mk == null) return;
-    final existing = db.aiRecord(uid);
-    if (existing != null && existing.by != _deviceId) {
-      // A peer owns the record. The text stays here, in the column, where this
-      // device's own search uses it — but republishing it under our id would
-      // mean trading writes with a device that holds more of the answer than
-      // we do. It publishes its own attachment text when it reads the bundle.
-      return;
-    }
-    db.putAiRecord(
-      existing != null
-          ? existing.copyWith(att: text)
-          : AiRecord(
-              uid: uid,
-              at: _now,
-              level: db.enrichLevelOf(uid) ?? 0,
-              by: _deviceId,
-              att: text,
-            ),
-      needsPush: true,
-    );
   }
 
   /// One-time catch-up: extract text for document files captured before this
@@ -3531,7 +2643,7 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     _extracting = true;
     try {
       for (final r in db.filesNeedingText(500)) {
-        if (_docExt(r.filename, r.mime) != null) await _extractDocText(r);
+        if (_isPlainTextDoc(r.filename, r.mime)) await _extractDocText(r);
       }
       // Attachment contents: notes whose bundled files haven't been read yet
       // (also catches relics synced in from other devices).
@@ -4356,7 +3468,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     if (r == null) return false;
     final u = r.copyWith(promoted: true, updatedAt: _now);
     db.upsert(u, queuePush: syncEnabled);
-    _queueCaptionIfNeeded(u);
     _refreshWindow();
     notifyListeners();
     _kickSync();
@@ -4374,19 +3485,9 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     }
     final u = r.copyWith(promoted: promoted, updatedAt: _now);
     _db?.upsert(u, queuePush: syncEnabled);
-    _queueCaptionIfNeeded(u);
     _refreshWindow();
     notifyListeners();
     _kickSync();
-  }
-
-  /// Labeling is vault-only for text and title-less photos, so saving an
-  /// unlabeled one re-queues it — the next worker cycle runs the labeler now
-  /// that it's promoted and writes the generated title as its title.
-  void _queueCaptionIfNeeded(Relic u, {bool bulk = false}) {
-    if (shouldRequeueForLabel(u, describeItems: _describeItems, bulk: bulk)) {
-      _db?.setEnrichLevel(u.uid, 0);
-    }
   }
 
   /// Retroactively promote every existing relic into the Vault — the one-time
@@ -4398,7 +3499,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       if (r.promoted) continue;
       final u = r.copyWith(promoted: true, updatedAt: _now);
       db.upsert(u, queuePush: syncEnabled);
-      _queueCaptionIfNeeded(u, bulk: true);
     }
     _refreshWindow();
     notifyListeners();
@@ -4410,7 +3510,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     _deleteBlobFiles(r.blobKey);
     final deletedAt = _now;
     _db?.deleteAndQueue(r.uid, deletedAt, queueDelete: syncEnabled);
-    _vec.remove(r.uid); // drop the cached embedding too
     _refreshWindow();
     notifyListeners();
     _kickSync();
@@ -4429,10 +3528,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     final res = db.clearUnpromoted(_now, queueDeletes: syncEnabled);
     if (res.uids.isEmpty) return 0;
     final gone = res.uids.toSet();
-    for (final uid in res.uids) {
-      _vec.remove(uid); // cached embeddings
-      _enrichFails.remove(uid); // stale failure counters
-    }
     _demoUids.removeWhere(gone.contains); // demo banner state stays honest
     _hybridUids?.removeWhere(gone.contains); // active fused ranking
     // Re-copying the same content after a clear should recapture it.
@@ -4614,17 +3709,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       if (next.length != old.length || !old.toSet().containsAll(next)) {
         _db!.setSuppressedTags(r.uid, next.toList());
       }
-    }
-    // Title/note/body feed the document embedding (string relics only —
-    // photos and files embed their OCR/caption text) — reset the enrich level
-    // so the background worker re-embeds (FTS is reindexed by upsert).
-    final embedChanged = cur.kind == Kind.string &&
-        (newContent != null ||
-            (title != null && title != cur.title) ||
-            (note != null && note != cur.note));
-    if (embedChanged) {
-      _db?.setEnrichLevel(r.uid, 0);
-      if (_mlEnrich && _sift != null) _startEnrichWorker();
     }
     _refreshWindow();
     notifyListeners();
@@ -5128,7 +4212,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       // relic queue on purpose: a record whose relic has not reached the server
       // yet is useless to the other devices, since they cannot apply it to a
       // row they do not have.
-      await _pushAiRecords();
     } finally {
       _flushing = false;
       if (_flushAgain) {
@@ -5414,7 +4497,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
               } catch (_) {}
             }
             db.delete(uid);
-            _vec.remove(uid);
             changed = true;
           }
         }
@@ -5428,10 +4510,8 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       // AI records last: they merge INTO relics, so pulling them after the
       // relics in the same cycle means a freshly-arrived item gets its title in
       // the same pass rather than a cycle later.
-      if (await _pullAiRecords()) changed = true;
       // And records whose relic only just showed up (either arrival order is
       // normal — they ride independent cursors).
-      if (_applyPendingAiRecords(db)) changed = true;
       _online = true;
       _lastSyncAt = _now;
       if (!_selfHost) await _fetchAccount();
@@ -5492,10 +4572,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
     final res = db.mergeTwins(_now, queueOps: syncEnabled);
     if (res.removed.isEmpty) return false;
     final gone = res.removed.toSet();
-    for (final uid in gone) {
-      _vec.remove(uid);
-      _enrichFails.remove(uid);
-    }
     _demoUids.removeWhere(gone.contains);
     _hybridUids?.removeWhere(gone.contains);
     _deleteBlobFilesBulk(res.orphanBlobKeys);
@@ -5544,874 +4620,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       final r = db.getByUid(p.uid);
       if (r != null) ensureBlob(r); // unawaited
     }
-  }
-
-  // --- on-device ML enrichment (sift sidecar) ---
-
-  void _startEnrichWorker() {
-    _enrichTimer?.cancel();
-    _enrichTimer = Timer.periodic(
-      const Duration(seconds: 6),
-      (_) => _enrichCycle(),
-    );
-  }
-
-  /// Classify a batch of saved (promoted) relics through the sift sidecar and
-  /// merge the results — extra tags for everything, OCR/caption text + a better
-  /// preview for images. Degrades to Stage-A while the models download. Mirrors
-  /// relic-app's enricher: scoped to the vault, idempotent via enrich_level,
-  /// and it never clobbers the user's title/note/user_tags.
-  Future<void> _enrichCycle() async {
-    final sift = _sift;
-    final db = _db;
-    if (_enriching || !_mlEnrich || sift == null || db == null) return;
-    _enriching = true;
-    // Claimed but not yet done. Held out here rather than inside the try so the
-    // finally can hand it back even when a pass throws part-way.
-    final unfinished = <String>{};
-    try {
-      // First cycle (and after each download) we re-check model readiness.
-      if (!_downloadingModels &&
-          !DateTime.now().isBefore(_downloadRetryAt) &&
-          (!sift.modelsReady || (_describeItems && !sift.labelerReady))) {
-        await sift.checkModels();
-        // The titler is optional to the core set, so a missing one never made
-        // the models "not ready"; with titles on it has to be fetched too.
-        if (!sift.modelsReady || (_describeItems && !sift.labelerReady)) {
-          _downloadingModels = true;
-          notifyListeners();
-          // background fetch; a later cycle upgrades Stage-A → full ML
-          unawaited(
-            sift.downloadModels(label: _describeItems).then((_) {
-              _downloadingModels = false;
-              // Offline or a failed fetch: back off (1, 2, 4 … 60 min) instead
-              // of starting a ~1 GB download again every 6 s cycle.
-              final ok = sift.modelsReady && (!_describeItems || sift.labelerReady);
-              _downloadFails = ok ? 0 : _downloadFails + 1;
-              _downloadRetryAt = ok
-                  ? DateTime.fromMillisecondsSinceEpoch(0)
-                  : DateTime.now().add(Duration(
-                      minutes: (1 << (_downloadFails - 1).clamp(0, 6)).clamp(1, 60)));
-              notifyListeners();
-            }),
-          );
-        }
-      }
-      final target = sift.modelsReady ? _levelMl : _levelStageA;
-      if (aiCapable) await _rescanRotatedPhotos(db);
-      // The settings "tagging N items…" progress line, refreshed per cycle.
-      // The number jumps when models become ready (target 1 → 3): correct —
-      // the full-ML pass really does revisit the corpus.
-      final backlog = db.countNeedingEnrich(target);
-      var changed = backlog != _enrichBacklog;
-      _enrichBacklog = backlog;
-      final found = db.needingEnrich(target, 12);
-      // Claim before spending anything. Whatever a peer is already working on,
-      // or has already finished, this device must not touch: that is what stops
-      // two desktops burning the same generative pass and landing on two
-      // different titles for one item.
-      //
-      // Only the ML pass is coordinated. Stage-A is heuristics over text the
-      // device already has: cheap, and deterministic enough that every device
-      // reaches the same answer, so there is nothing to divide up and a claim
-      // round trip would be pure latency.
-      final batch = aiCapable
-          ? await _claimAiWork(found, target)
-              .then((g) => [for (final r in found) if (g.contains(r.uid)) r])
-          : found;
-      // Drive the per-row "Analyzing…" spinner. The whole batch lights up, not
-      // just the item in flight: everything here is queued and will be picked
-      // up in this pass, and a row that sat blank for a few seconds before
-      // spinning would read as "nothing is happening".
-      if (batch.isNotEmpty) {
-        _analyzing = batch.map((r) => r.uid).toSet();
-        notifyListeners();
-      }
-      if (aiCapable) unfinished.addAll(batch.map((r) => r.uid));
-      for (final r in batch) {
-        if (await _enrichOne(sift, r, _stampLevel(r, target))) changed = true;
-        unfinished.remove(r.uid);
-        // Clear per item so the spinner retreats down the list as it goes.
-        if (_analyzing.remove(r.uid)) notifyListeners();
-      }
-      // Ship what this pass produced now rather than on the next sync tick:
-      // a phone that just shared a photo is waiting on the name this desk
-      // read out of it, and the tick is up to 45 s away.
-      if (_aiRecordsOwed) {
-        _aiRecordsOwed = false;
-        _kickSync();
-      }
-      // Embed anything a peer generated for us. Deliberately after the batch:
-      // generating is the scarce work, indexing is the cheap work, and the
-      // cheap work must never delay the scarce work.
-      // 24 per 6 s cycle: an embed-only pass is ~0.1 s an item, and after a
-      // model change it has the whole vault to redo (~25 min for 6,700 items).
-      if (sift.modelsReady && await _backfillVectors(sift, 24)) changed = true;
-      if (_publishExistingVectors(db, 200)) changed = true;
-      // The backfill re-queues records it put vectors on; same reasoning as
-      // above, a phone searching by meaning is waiting on them.
-      if (_aiRecordsOwed) {
-        _aiRecordsOwed = false;
-        _kickSync();
-      }
-      final searchLeft = (sift.modelsReady && _aiEmbeddings)
-          ? (db.countNeedingVectors(_levelMl) - _embedSkip.length).clamp(0, 1 << 30)
-          : 0;
-      if (searchLeft != _searchBacklog) {
-        _searchBacklog = searchLeft;
-        changed = true;
-      }
-      if (changed) {
-        _refreshWindow();
-        notifyListeners();
-      }
-    } finally {
-      _enriching = false;
-      // Anything claimed but not finished (a throw mid-batch, the models
-      // unloaded under us) goes back to the pool now, instead of sitting locked
-      // until the lease expires and leaving a peer idle in the meantime.
-      if (unfinished.isNotEmpty) unawaited(_releaseAiWork(unfinished));
-      // A throw mid-batch must not strand spinners on rows forever.
-      if (_analyzing.isNotEmpty) {
-        _analyzing = {};
-        notifyListeners();
-      }
-    }
-  }
-
-  /// One-time: send back through the models every photo that was read on its
-  /// side. Those are the ones whose file carries an EXIF rotate tag, since sift
-  /// used to ignore it. Everything else keeps the read it has.
-  ///
-  /// Only the local copy of each photo is looked at, and only its first
-  /// [exifHeadBytes]. A photo this desk never downloaded is left to a desk that
-  /// has it; its better read reaches here as a level 4 record.
-  Future<void> _rescanRotatedPhotos(RelicDb db) async {
-    if (_uprightRescanned) return;
-    // Done first, like [_convergeAiRecords]: a crash part-way leaves the photos
-    // already re-queued correct, and never re-reads the vault on every launch.
-    _uprightRescanned = true;
-    _savePrefs();
-    var requeued = 0;
-    for (final p in db.photosReadBetween(_levelMl, _levelUpright)) {
-      final path = _blobPathIfExists(p.blobKey);
-      if (path == null) continue;
-      Uint8List head;
-      try {
-        final f = await File(path).open();
-        try {
-          head = await f.read(exifHeadBytes);
-        } finally {
-          await f.close();
-        }
-      } catch (_) {
-        continue;
-      }
-      final o = jpegExifOrientation(head);
-      if (o != null && o != 1) {
-        db.setEnrichLevel(p.uid, _levelStageA);
-        requeued++;
-      }
-    }
-    if (requeued > 0) {
-      debugPrint('enrich: re-reading $requeued photo(s) stored sideways');
-    }
-  }
-
-  /// Consecutive per-uid enrich failures (in-memory). After [_enrichMaxFails]
-  /// the item's level is force-set so one bad item can't stall the newest-first
-  /// batch forever; a restart clears the counter and retries.
-  final Map<String, int> _enrichFails = {};
-  static const int _enrichMaxFails = 5;
-
-  bool _enrichFailed(RelicDb db, String uid, int level) {
-    final n = (_enrichFails[uid] ?? 0) + 1;
-    _enrichFails[uid] = n;
-    if (n >= _enrichMaxFails) db.setEnrichLevel(uid, level);
-    return false;
-  }
-
-  /// Uids whose embedding attempt produced nothing this session, so a text the
-  /// embedder will not take (or a sidecar that keeps failing on it) does not
-  /// come back every six seconds. Cleared by a restart, which is the right
-  /// cadence for retrying something that may have been a transient fault.
-  final Set<String> _embedSkip = {};
-
-  /// The document this device embeds for [r].
-  ///
-  /// Kept deliberately in step with the composition in [_enrichOne]: a vector
-  /// is only worth anything if it means the same thing on every device, and
-  /// two machines embedding different documents for one item would rank the
-  /// same query differently.
-  static String embedDocFor(Relic r) => r.kind == Kind.string
-      // Title and note carry the strongest search intent, so they are part of
-      // the embedded document rather than metadata beside it.
-      ? [r.title, r.note, r.content]
-          .whereType<String>()
-          .where((x) => x.trim().isNotEmpty)
-          .join('\n')
-      // Everything else embeds the text that was read out of it. On the device
-      // that ran the models that text came from OCR or document extraction;
-      // here it arrived in an AI record, which is the whole point.
-      : (r.content ?? '').trim();
-
-  /// Give the local semantic index the items whose models ran on another
-  /// device. Returns whether anything landed.
-  ///
-  /// No claim and no publish: an embedding is per-device state, like the FTS
-  /// rows next to it. Two devices doing this in parallel is not duplicated work
-  /// in the sense the claim exists to prevent, because neither result travels.
-  Future<bool> _backfillVectors(SiftSidecar sift, int limit) async {
-    final db = _db;
-    // With embeddings off the user has opted out of the semantic leg entirely;
-    // building an index they asked not to have would be spending their battery
-    // to ignore the result.
-    if (db == null || !_aiEmbeddings) return false;
-    var changed = false;
-    // Items that can never get a vector (a bare "722889", "No.") stay at the
-    // head of the newest-first list forever. Ask past them, or a whole-vault
-    // rebuild (a new embedding model) stalls behind the first `limit` of them.
-    final fetch = (limit + _embedSkip.length).clamp(limit, 5000);
-    var done = 0;
-    for (final r in db.needingVectors(_levelMl, fetch)) {
-      if (_disposed || done >= limit) break;
-      if (_embedSkip.contains(r.uid)) continue;
-      // The device that ran the models may have sent its vectors along with
-      // the title. Same model: take them and skip the embedding.
-      if (_importAiVectors(db, db.aiRecord(r.uid))) {
-        changed = true;
-        continue;
-      }
-      done++;
-      final doc = embedDocFor(r);
-      if (doc.isEmpty) {
-        _embedSkip.add(r.uid);
-        continue;
-      }
-      // label: false is the point of the whole pass. The caption and the tags
-      // already exist and travelled here; re-running the labeler would spend
-      // minutes to produce a second, different answer to a settled question.
-      final res = await sift.classifyText(doc,
-          ml: true, label: false, context: _contextFor(db, r));
-      final vec = res?.textVector;
-      if (vec == null || vec.isEmpty) {
-        _embedSkip.add(r.uid);
-        continue;
-      }
-      _noteVectorModel(res?.textModel);
-      final chunks = [vec, ...?res?.textChunkVectors];
-      db.upsertVectors(r.uid, chunks);
-      _vec[r.uid] = [for (final c in chunks) Float32List.fromList(c)];
-      _attachVectors(db, r.uid, chunks, res?.textModel);
-      changed = true;
-    }
-    return changed;
-  }
-
-  /// One-time per model: put the vectors this device ALREADY holds on the
-  /// items' AI records, so phones can search the existing vault by meaning.
-  ///
-  /// [_attachVectors] only runs when an item is embedded. A vault embedded
-  /// before vectors travelled (1.0.59), or a model swap that keeps the vectors
-  /// (the gather-first graph is bit-identical), would otherwise reach phones
-  /// only as new items arrive. No model runs here: it re-uses the stored
-  /// vectors, [limit] items per cycle, and records the model when nothing is
-  /// left. Ownership rules are [RelicDb.attachAiVectors]'s: a record another
-  /// device owns is updated locally and published by its owner's own pass.
-  bool _publishExistingVectors(RelicDb db, int limit) {
-    final model = _vectorModel;
-    if (model == null || model.isEmpty || !_aiEmbeddings) return false;
-    if (_vecPublishedModel == model) return false;
-    var done = 0;
-    for (final e in _vec.entries) {
-      if (done >= limit) break;
-      if (_vecPublishTried.contains(e.key)) continue;
-      final rec = db.aiRecord(e.key);
-      if (rec?.vec?.model == model) continue;
-      _vecPublishTried.add(e.key);
-      _attachVectors(db, e.key, [for (final c in e.value) c.toList()], model);
-      done++;
-    }
-    if (done == 0) {
-      _vecPublishedModel = model;
-      _savePrefs();
-    }
-    return done > 0;
-  }
-
-  /// Put the vectors this device just computed on the item's AI record, so a
-  /// device with no model (a phone) can search the item by meaning. Whether
-  /// the record goes back out is decided in [RelicDb.attachAiVectors]: only a
-  /// record this device owns is re-published.
-  void _attachVectors(
-      RelicDb db, String uid, List<List<double>> chunks, String? model) {
-    if (model == null || model.isEmpty || chunks.isEmpty) return;
-    final queued = db.attachAiVectors(
-      uid,
-      AiVectors.quantize(model, chunks),
-      deviceId: _deviceId,
-      now: _now,
-      publish: syncEnabled,
-    );
-    if (queued) _aiRecordsOwed = true;
-  }
-
-  /// Take the vectors a record carries into this device's semantic index, if
-  /// they are from the model this device searches with. Returns whether they
-  /// landed.
-  ///
-  /// Only a model match counts: two models put the same text in unrelated
-  /// places, and a vector from the wrong one would rank garbage. Vectors this
-  /// device computed itself are kept over a peer's copy, which went through
-  /// int8 on the wire. With embeddings off the user has opted out of the
-  /// semantic leg, and an index they asked not to have is not built from a
-  /// peer's work either.
-  bool _importAiVectors(RelicDb db, AiRecord? rec) {
-    if (rec == null) return false;
-    final chunks = importableVectors(
-      rec.vec,
-      model: _vectorModel,
-      embeddings: _aiEmbeddings,
-      haveLocal: _vec.containsKey(rec.uid),
-    );
-    if (chunks == null) return false;
-    db.upsertVectors(rec.uid, chunks);
-    _vec[rec.uid] = chunks;
-    return true;
-  }
-
-  /// The rule behind [_importAiVectors], on its own so it can be pinned: the
-  /// chunks of [vec] as unit-length floats when they are worth taking, else
-  /// null. [model] is the model this device searches with (null until it has
-  /// been seen, in which case nothing is comparable yet).
-  @visibleForTesting
-  static List<Float32List>? importableVectors(
-    AiVectors? vec, {
-    required String? model,
-    required bool embeddings,
-    required bool haveLocal,
-  }) {
-    if (vec == null || vec.chunks.isEmpty) return null;
-    if (!embeddings || haveLocal) return null;
-    if (model == null || vec.model != model) return null;
-    return [for (var i = 0; i < vec.chunks.length; i++) vec.chunk(i)];
-  }
-
-  Future<bool> _enrichOne(SiftSidecar sift, Relic r, int level) async {
-    final db = _db!;
-    final ml = sift.modelsReady;
-    SiftResult? res;
-    if (r.kind == Kind.string) {
-      // Embed what the user knows the item AS, not just its raw content:
-      // title and note carry the strongest search intent ("Stripe webhook
-      // retry logic" on a code snippet), so they join the embedded document.
-      final t = [r.title, r.note, r.content]
-          .whereType<String>()
-          .where((x) => x.trim().isNotEmpty)
-          .join('\n');
-      if (t.trim().isEmpty) {
-        db.setEnrichLevel(r.uid, level);
-        return false;
-      }
-      res = await sift.classifyText(
-        t,
-        ml: ml,
-        // Text gets labeled too, not just images: most of a vault IS text, and
-        // it is where the taxonomy gap actually lives (74% of items carried no
-        // subject tag). Vault-only by default — a second per item is not worth
-        // spending on a clipboard line nobody saved — unless the user opts the
-        // whole stream in.
-        label: shouldLabelText(
-          describeItems: _describeItems,
-          describeEverything: _describeEverything,
-          promoted: r.promoted,
-        ),
-        embeddings: _aiEmbeddings,
-        context: _contextFor(db, r),
-      );
-    } else if (r.kind == Kind.photo || r.kind == Kind.file) {
-      final ok = await ensureBlob(r);
-      final path = _blobPathIfExists(r.blobKey);
-      if (!ok || path == null) {
-        return _enrichFailed(db, r.uid, level); // blob not here → retry later
-      }
-      res = await sift.classifyPath(
-        path,
-        ml: ml,
-        kind: r.kind == Kind.photo ? 'image' : 'file',
-        // Photos are labeled in stream and vault alike: a text-less image is
-        // otherwise unfindable, which is not true of a text clipping.
-        label: _describeItems && r.kind == Kind.photo,
-        ocr: _aiOcr,
-        imageTags: _aiImageTags,
-        embeddings: _aiEmbeddings,
-      );
-    } else {
-      db.setEnrichLevel(r.uid, level);
-      return false;
-    }
-    if (res == null) {
-      return _enrichFailed(db, r.uid, level); // sidecar failed → retry
-    }
-    _enrichFails.remove(r.uid);
-
-    // Re-read the latest row BEFORE writing anything: if the relic was deleted
-    // while we classified, writing now would resurrect it (orphan vectors +
-    // an undead row racing its own tombstone).
-    final cur = db.getByUid(r.uid);
-    if (cur == null) return false;
-    // A copy the classifier recognizes as a secret keeps no context. (sift
-    // already ignored it for this item; this drops the stored row.)
-    if (res.relicTags.contains('secret')) db.deleteCopyContext(r.uid);
-
-    // Persist the document embedding(s) for semantic / hybrid search: the
-    // whole-doc vector first, then the extra chunks. Those cover long
-    // documents AND the generated title, which sift emits as its own chunk
-    // rather than mixing into the doc vector, so chunk 0 keeps meaning the
-    // same thing it meant in every previously-indexed vault. Search takes the
-    // max across an item's chunks, so this needs nothing on the query side.
-    var wroteVector = false;
-    AiVectors? aiVec;
-    if (res.textVector != null && res.textVector!.isNotEmpty) {
-      _noteVectorModel(res.textModel);
-      final chunks = [res.textVector!, ...?res.textChunkVectors];
-      db.upsertVectors(r.uid, chunks);
-      _vec[r.uid] = [for (final c in chunks) Float32List.fromList(c)];
-      wroteVector = true;
-      // The same vectors ride the AI record below, so a device with no model
-      // of its own can still search this item by meaning.
-      if (res.textModel case final m? when m.isNotEmpty) {
-        aiVec = AiVectors.quantize(m, chunks);
-      }
-    }
-
-    // Machine tags the user explicitly removed stay removed.
-    final suppressed = db.suppressedTags(r.uid).toSet();
-    // Open-vocabulary tags are unbounded, so they never reach a relic raw:
-    // near-duplicates snap onto one representative and a representative has to
-    // recur before it earns a chip. Canonical forms are what get stored, and
-    // provisional ones are stored too — search should find them the first time,
-    // it is only the chip that waits.
-    final boundLabelTags = await _boundLabelTags(db, res.labelTags);
-    // Friendly extension chips (backfills older file relics captured before the
-    // type map existed). The sift sidecar's generic "file"/"archive"/"binary"
-    // category tags are dropped for files — the ext chips are clearer.
-    final extChips = r.kind == Kind.file
-        ? fileTypeChips(cur.filename)
-        : const <String>[];
-    // Deterministic tags from the OCR/extracted text of an image or document, so
-    // a screenshot of an invoice is findable by "number"/"currency"/etc. — not
-    // just by its pixels. Content-shape tags (code/json/markdown) are noise on a
-    // whole image/doc, and `secret` honors the mask preference.
-    const ocrTagBlocklist = {'code', 'json', 'markdown'};
-    final ocrText =
-        r.kind == Kind.string ? '' : (res.extractedText?.trim() ?? '');
-    final textTags = ocrText.isEmpty
-        ? const <String>[]
-        : detectTags(ocrText).where(
-            (t) =>
-                !ocrTagBlocklist.contains(t) &&
-                (_maskSecrets || t != 'secret'),
-          );
-    // What the MODELS contributed, before this device's own dedupe and
-    // suppression is applied. This is the set that travels in the AI record:
-    // a peer has its own suppressed tags and its own existing chips, so it has
-    // to do that filtering itself rather than inherit ours. Extension chips are
-    // deliberately absent — those are derived from the filename, so every
-    // device already produces them identically and shipping them would be pure
-    // wire weight.
-    final aiTags = <String>[];
-    final aiSeen = <String>{};
-    for (final t in [
-      ...boundLabelTags,
-      ...res.relicTags.where(
-        (t) =>
-            (_maskSecrets || t != 'secret') &&
-            // sift's content-shape tags are noise on a whole image/document
-            // (the v2 migration scrubbed exactly this class once already).
-            !(r.kind != Kind.string && ocrTagBlocklist.contains(t)) &&
-            !(r.kind == Kind.file && _genericFileTags.contains(t)),
-      ),
-      ...textTags.where((t) => !(r.kind == Kind.file && _genericFileTags.contains(t))),
-    ]) {
-      // Cross-source dedupe: the labeler and the classifier can land on the
-      // same word, and only the per-source checks below caught that before.
-      if (aiSeen.add(t.toLowerCase())) aiTags.add(t);
-    }
-
-    // Case-insensitive views for dedupe: extension chips are Capitalized
-    // ("Markdown") while sift/detector tags are lowercase ("markdown") — an
-    // exact-case check let both land on one relic as duplicate-looking chips.
-    final curLower = cur.tags.map((t) => t.toLowerCase()).toSet();
-    final extLower = extChips.map((t) => t.toLowerCase()).toSet();
-    final tags = <String>[
-      ...cur.tags,
-      ...extChips.where((t) =>
-          !curLower.contains(t.toLowerCase()) &&
-          !suppressed.contains(t.toLowerCase())),
-      ...aiTags.where(
-        (t) =>
-            !curLower.contains(t.toLowerCase()) &&
-            !extLower.contains(t.toLowerCase()) &&
-            !suppressed.contains(t.toLowerCase()),
-      ),
-    ];
-    var content = cur.content;
-    var preview = cur.preview;
-    var title = cur.title;
-    if (r.kind != Kind.string) {
-      final tx = res.extractedText?.trim();
-      if (tx != null && tx.isNotEmpty) content = tx; // OCR/caption → searchable
-      // A file keeps its filename as the headline — never rename it to the first
-      // line of its extracted text. Only photos (which have no filename) adopt
-      // sift's text/caption preview.
-      if (r.kind != Kind.file && res.preview.trim().isNotEmpty) {
-        preview = res.preview.trim();
-      }
-    }
-    // The name the models propose. The labeler's description when it ran, and
-    // otherwise, for a photo, the first line of what OCR read out of it: a
-    // screenshot of a receipt is then "Blue Bottle Coffee" rather than
-    // IMG_4821.jpg, on this desk and, through the record below, on the phone
-    // that shared it. Text items only ever get the labeler's answer.
-    final aiCaption = res.caption?.trim();
-    final aiTitle = (aiCaption != null && aiCaption.isNotEmpty)
-        ? aiCaption
-        : r.kind == Kind.photo
-            ? titleFromExtractedText(ocrText)
-            : null;
-    // Deliberately outside the block above: that one is for extracted text, and
-    // its `kind != string` guard would make this unreachable for the text the
-    // labeler now handles.
-    title = titleAfterLabel(
-      kind: r.kind,
-      current: cur.title,
-      caption: aiTitle,
-      filename: cur.filename,
-      content: cur.content,
-    );
-
-    // Record what the models produced as a document of its own, so it can reach
-    // the user's other devices. Without this the whole pass is a local side
-    // effect: the title shows up on the machine that happened to run the models
-    // and nowhere else, and every other device re-runs them to get its own
-    // (different) answer. Note this stores what the AI SAID, not what landed on
-    // the row — if the user had already titled the item, `title` above keeps
-    // their name while the record still carries the generated one, so a peer
-    // that has no title yet can still use it.
-    final rec = AiRecord(
-      uid: r.uid,
-      at: _now,
-      level: level,
-      by: _deviceId,
-      title: aiTitle,
-      tags: aiTags,
-      // What the models READ, not just what they said about it. Without this a
-      // screenshot of an invoice is findable by its text on this desk and
-      // nowhere else, because OCR output lands in the relic's content column
-      // and that column only travels on a user edit.
-      text: ocrText.isEmpty ? null : ocrText,
-      vec: aiVec,
-    );
-    // An empty record would still claim its uid under earliest-wins and then
-    // lock every other device out of producing a real one.
-    //
-    // Only the ML pass publishes. Stage-A output is heuristics over text the
-    // peer already has, so it would derive the same tags itself: sending them
-    // is wire traffic that buys nothing, and it would put a placeholder record
-    // in front of the real one.
-    if (!rec.isEmpty) {
-      final push = syncEnabled && ml;
-      if (db.putAiRecord(rec, needsPush: push) && push) _aiRecordsOwed = true;
-    }
-
-    final changed =
-        tags.length != cur.tags.length ||
-        content != cur.content ||
-        preview != cur.preview ||
-        title != cur.title;
-    if (changed) {
-      // copyWith so every untouched field (attachments, note, …) survives —
-      // enrichment must never drop data it doesn't rewrite. updatedAt is
-      // deliberately left alone (local-only enrichment: don't disturb LWW).
-      db.upsert(
-        cur.copyWith(
-          tags: tags,
-          title: title,
-          content: content,
-          preview: preview,
-        ),
-      );
-    }
-    db.setEnrichLevel(r.uid, level);
-    // A vector-only write also counts as a change: the caller's notify is what
-    // flips the settings status off "keyword-only" when the first vector lands.
-    return changed || wroteVector;
-  }
-
-  // --- AI records: sharing the models' output across devices ---
-  //
-  // The models run on whichever device can run them, and the result reaches all
-  // of them. Two things have to be true for that to work:
-  //
-  //   * only one device does the work for a given item, or you pay for the same
-  //     generative pass N times and get N different titles (the labeler is not
-  //     deterministic across machines), and
-  //   * the result travels without touching the relic's updated_at, or every
-  //     background tagging pass looks like a user edit.
-  //
-  // The first is the claim lease, the second is the separate record. See
-  // worker/src/ai.ts.
-
-  /// Whether this device should be doing AI work at all.
-  ///
-  /// Phones never are, and low-powered laptops may never be: the models are
-  /// gigabytes of weights and minutes of compute. A big desktop does the work
-  /// and everyone else consumes the result. This is a capability, deliberately
-  /// not a preference — the user should not have to nominate a machine, and
-  /// nominating one that is asleep would stall the whole account.
-  bool get aiCapable {
-    if (!Platform.isWindows && !Platform.isMacOS && !Platform.isLinux) {
-      return false;
-    }
-    return _mlEnrich && (_sift?.modelsReady ?? false);
-  }
-
-  /// Ask the server which of [batch] this device should work on.
-  ///
-  /// Returns the uids we won. Anything a peer is already working on, or has
-  /// already finished at this level or better, is excluded — those we either
-  /// leave alone or mark done locally so they stop coming back every cycle.
-  ///
-  /// Offline (or on a self-host build with no account) there is no coordinator,
-  /// so the whole batch is granted: a single-device vault must keep working
-  /// exactly as it does today, and duplicate work is impossible with one device.
-  Future<Set<String>> _claimAiWork(List<Relic> batch, int level) async {
-    // Nothing to divide up, so there is nobody to ask. This runs on the 6-second
-    // enrich timer, which never stops, and an idle vault has an empty batch
-    // every single time — so without this the app posts {"items":[]} forever.
-    //
-    // It was not free. Measured against production on 2026-09-22: 64% of EVERY
-    // request the Worker served was one of these empty polls (300 of 300 sampled
-    // bodies were 12 bytes), five idle desktops at exactly ten a minute each.
-    // The server answers an empty claim without touching D1, but authentication
-    // runs first and charged the database before the handler ever saw the body,
-    // so an empty poll was pure cost start to finish.
-    if (batch.isEmpty) return const <String>{};
-    final db = _db;
-    if (db == null) return batch.map((r) => r.uid).toSet();
-    if (!syncEnabled || _mk == null || (_deviceId?.isEmpty ?? true)) {
-      return batch.map((r) => r.uid).toSet();
-    }
-    try {
-      final resp = await http
-          .post(
-            Uri.parse(_u('/ai/claim')),
-            headers: {..._h, 'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'items': [
-                for (final r in batch) {'uid': r.uid, 'level': _stampLevel(r, level)},
-              ],
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (resp.statusCode != 200) {
-        // The coordinator is unreachable or unhappy. Working anyway is the
-        // right failure mode: a duplicate title is a far smaller problem than
-        // a vault that silently stops tagging whenever the server hiccups.
-        return batch.map((r) => r.uid).toSet();
-      }
-      final body = jsonDecode(resp.body) as Map<String, dynamic>;
-      final granted = (body['granted'] as List?)?.cast<String>().toSet() ?? {};
-      // A peer already finished these. Adopt its level so this device stops
-      // asking; the content itself arrives on the next AI pull.
-      for (final d in (body['done'] as List?) ?? const []) {
-        final m = (d as Map).cast<String, dynamic>();
-        final uid = m['uid'] as String?;
-        final lv = (m['level'] as num?)?.toInt();
-        if (uid != null && lv != null) db.raiseEnrichLevel(uid, lv);
-      }
-      return granted;
-    } catch (_) {
-      return batch.map((r) => r.uid).toSet(); // offline — see above
-    }
-  }
-
-  /// Hand back leases we won but did not use, so a peer can pick them up in
-  /// seconds rather than waiting out the lease. Best-effort by design: every
-  /// lease expires on its own, so a failure here costs latency, never work.
-  Future<void> _releaseAiWork(Iterable<String> uids) async {
-    final list = uids.toList();
-    if (list.isEmpty || !syncEnabled || _mk == null) return;
-    try {
-      await http
-          .post(
-            Uri.parse(_u('/ai/release')),
-            headers: {..._h, 'Content-Type': 'application/json'},
-            body: jsonEncode({'uids': list}),
-          )
-          .timeout(const Duration(seconds: 10));
-    } catch (_) {}
-  }
-
-  /// One-time reconciliation of AI titles that predate AI records.
-  ///
-  /// Two machines that both enriched this vault each hold their own titles,
-  /// generated independently and never shared. This publishes what is already
-  /// here so they converge on one answer. It runs no models and generates
-  /// nothing new: the deliberate backfill of never-titled items is a separate
-  /// decision, not this.
-  void _convergeAiRecords() {
-    final db = _db;
-    if (db == null || _aiConverged || !syncEnabled || _mk == null) return;
-    // Mark it done first. A crash mid-seed leaves whatever landed already
-    // queued and correct, whereas retrying forever on a vault that trips the
-    // insert would re-scan the corpus on every launch.
-    _aiConverged = true;
-    _savePrefs();
-    try {
-      db.seedAiRecordsFromRelics(minLevel: _levelMl, by: _deviceId);
-    } catch (_) {}
-  }
-
-  /// Publish the AI records this device generated and still owes the server.
-  Future<void> _pushAiRecords() async {
-    final db = _db;
-    if (db == null || !syncEnabled || _mk == null) return;
-    _convergeAiRecords();
-    for (final rec in db.aiRecordsNeedingPush(limit: 25)) {
-      try {
-        final sealed =
-            await RelicCrypto.sealAiPayload(_mk!, rec.uid, rec.toPayload());
-        final resp = await http
-            .put(
-              Uri.parse(_u('/ai/${rec.uid}')),
-              headers: {..._h, 'Content-Type': 'application/json'},
-              body: jsonEncode({
-                'v': 1,
-                'uid': rec.uid,
-                'ai_at': rec.at,
-                'level': rec.level,
-                'n': sealed['n'],
-                'ct': sealed['ct'],
-              }),
-            )
-            .timeout(kNetTimeout);
-        if (resp.statusCode >= 200 && resp.statusCode < 300) {
-          // Settled either way: `stale: true` means a peer's result won, which
-          // is an answer, not a failure. Retrying would loop forever.
-          db.markAiPushed(rec.uid);
-          _online = true;
-        } else if (_permanentSyncStatus(resp.statusCode)) {
-          // Malformed or over cap: it will never be accepted, so stop owing it
-          // rather than retrying every cycle for the life of the vault.
-          db.markAiPushed(rec.uid);
-        } else {
-          return; // reachable but refused (401 mid-refresh, 429, 5xx) — retry
-        }
-      } catch (_) {
-        _online = false;
-        return; // offline: keep the rest queued
-      }
-    }
-  }
-
-  /// Pull AI records produced by this account's other devices.
-  Future<bool> _pullAiRecords() async {
-    final db = _db;
-    if (db == null || !syncEnabled || _mk == null) return false;
-    var changed = false;
-    try {
-      var maxAt = _aiCursor;
-      String? cursor;
-      do {
-        final resp = await http
-            .get(
-              Uri.parse(_u('/ai')).replace(queryParameters: {
-                'since': '$_aiCursor',
-                'limit': '500',
-                'cursor': ?cursor,
-              }),
-              headers: _h,
-            )
-            .timeout(_pageTimeout);
-        if (resp.statusCode != 200) return changed;
-        final body = jsonDecode(resp.body) as Map<String, dynamic>;
-        final items = (body['items'] as List).cast<Map<String, dynamic>>();
-        for (final env in items) {
-          final at = (env['ai_at'] as num).toInt();
-          if (at > maxAt) maxAt = at;
-          final uid = env['uid'] as String;
-          final p = await RelicCrypto.openAiPayload(
-              _mk!, uid, env['n'] as String, env['ct'] as String);
-          if (p == null) continue; // not ours to read, or tampered with
-          final rec = AiRecord.fromWire(env, p);
-          // Already published by definition — never echo it back.
-          if (!db.putAiRecord(rec, needsPush: false)) continue;
-          if (_applyAiRecord(db, rec)) changed = true;
-        }
-        cursor = body['next_cursor'] as String?;
-      } while (cursor != null);
-      // Same off-by-one guard the relic cursor uses: rewind a second so a
-      // record written in the same second as the cursor is not skipped.
-      if (maxAt - 1 > _aiCursor) _aiCursor = maxAt - 1;
-    } catch (_) {
-      _online = false;
-    }
-    return changed;
-  }
-
-  /// Merge an AI record into its relic. Returns whether the row changed.
-  ///
-  /// Returns false when the relic is not here yet: records and relics ride
-  /// independent cursors, so either arrival order is normal. The record stays
-  /// stored and [_applyPendingAiRecords] picks it up once the relic lands.
-  bool _applyAiRecord(RelicDb db, AiRecord rec) {
-    final cur = db.getByUid(rec.uid);
-    if (cur == null) return false;
-    final merged = mergeAiRecord(
-      cur: cur,
-      rec: rec,
-      suppressed: db.suppressedTags(rec.uid).toSet(),
-    );
-    // Attachment text sits in a column of its own rather than on the relic, so
-    // it is applied separately and reindexes itself.
-    final attChanged =
-        rec.att != null && db.applyAttachmentText(rec.uid, rec.att!);
-    final changed = merged.tags.length != cur.tags.length ||
-        merged.title != cur.title ||
-        merged.content != cur.content;
-    if (changed) {
-      // No queuePush and no updatedAt bump: AI output travels as its own
-      // record, so writing it here must not look like a user edit.
-      //
-      // The content write is what puts a peer's OCR into this device's search
-      // index — upsert re-derives the FTS rows, so the text is findable here
-      // the moment it lands, without this machine ever opening the image.
-      db.upsert(cur.copyWith(
-        tags: merged.tags,
-        title: merged.title,
-        content: merged.content,
-      ));
-    }
-    // The vectors the producing device sent along, so a second desktop does
-    // not re-embed what the first already did.
-    final vecChanged = _importAiVectors(db, rec);
-    // The point of the whole exercise: this device now considers the item done
-    // and will not run the models on it.
-    db.raiseEnrichLevel(rec.uid, rec.level);
-    return changed || attChanged || vecChanged;
-  }
-
-  /// Apply records whose relic has since arrived (or which predate a level bump
-  /// on this device). Cheap indexed lookup; runs once per sync cycle.
-  bool _applyPendingAiRecords(RelicDb db) {
-    var changed = false;
-    for (final uid in db.aiRecordsUnapplied()) {
-      final rec = db.aiRecord(uid);
-      if (rec != null && _applyAiRecord(db, rec)) changed = true;
-    }
-    return changed;
   }
 
   Future<void> _fetchAccount() async {
@@ -6489,7 +4697,7 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
       // a file written by an older build still parses (its AI cursor reads 0,
       // which just re-pulls records that are idempotent to apply anyway).
       _cursorFile
-          .writeAsStringSync('$_cursor,$_tombCursor,$_lastSyncAt,$_aiCursor');
+          .writeAsStringSync('$_cursor,$_tombCursor,$_lastSyncAt');
     } catch (_) {}
   }
 
@@ -6500,7 +4708,6 @@ class LocalDeskRepo extends ChangeNotifier implements RelicRepo, BillingRepo {
         _cursor = int.tryParse(parts[0]) ?? 0;
         if (parts.length > 1) _tombCursor = int.tryParse(parts[1]) ?? 0;
         if (parts.length > 2) _lastSyncAt = int.tryParse(parts[2]) ?? 0;
-        if (parts.length > 3) _aiCursor = int.tryParse(parts[3]) ?? 0;
       }
     } catch (_) {}
   }

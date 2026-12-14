@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Relic — Linux release build (docs/linux-port.md Phase 6).
 # The Linux twin of build_release.ps1 / build_release_macos.sh: version from
-# pubspec → flutter build → cargo sift/cli → bundle → tarball (+ AppImage) in
+# pubspec → flutter build → cargo cli → bundle → tarball (+ AppImage) in
 # dist/.
 #
 # There is no signing wall here, which is the point: unlike Windows and macOS,
@@ -14,11 +14,6 @@
 # Options:
 #   --appimage        also build relic-<ver>-x86_64.AppImage (self-update needs
 #                     it; appimagetool is fetched on demand)
-#   --ort <path>      libonnxruntime .so to ship beside sift
-#                     (default: fetched from the official onnxruntime release)
-#   --skip-sift       ship without the ML sidecar (a much smaller tarball; the
-#                     app degrades to the deterministic pipeline)
-#   --stage-ort       print the one-time model-mirror upload command and exit
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,15 +22,9 @@ ROOT="$(dirname "$APP_DIR")"
 DIST="$ROOT/dist"
 
 WANT_APPIMAGE=0
-ORT_SO=""
-SKIP_SIFT=0
-STAGE_ORT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --appimage) WANT_APPIMAGE=1; shift ;;
-    --ort) ORT_SO="$2"; shift 2 ;;
-    --skip-sift) SKIP_SIFT=1; shift ;;
-    --stage-ort) STAGE_ORT=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -48,41 +37,6 @@ VER="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$APP_DI
 [[ -n "$VER" ]] || { echo "could not read version from pubspec.yaml" >&2; exit 1; }
 echo "==> Relic $VER (linux-x64)"
 
-# --- ONNX Runtime for the sift sidecar (ort api-24 ⇒ 1.24.x). The release
-#     tarball carries it beside sift, so a packaged install never downloads a
-#     runtime; pipeline::init_ort probes beside the executable first.
-ORT_VERSION="1.24.2"
-if [[ -z "$ORT_SO" && "$SKIP_SIFT" == "0" ]]; then
-  ORT_CACHE="$ROOT/target/ort-linux-x64-$ORT_VERSION"
-  ORT_SO="$ORT_CACHE/onnxruntime-linux-x64-$ORT_VERSION/lib/libonnxruntime.so.$ORT_VERSION"
-  if [[ ! -f "$ORT_SO" ]]; then
-    echo "==> fetching onnxruntime $ORT_VERSION wheel from PyPI"
-    mkdir -p "$ORT_CACHE/extracted"
-    mkdir -p "$(dirname "$ORT_SO")"
-    python3 -m pip download --only-binary=:all: --no-deps -d "$ORT_CACHE" "onnxruntime==$ORT_VERSION"
-    unzip -q -o "$ORT_CACHE"/*.whl -d "$ORT_CACHE/extracted"
-    FOUND_SO=$(find "$ORT_CACHE/extracted" -name "libonnxruntime.so*" | head -n1)
-    if [[ -z "$FOUND_SO" ]]; then
-      echo "could not find libonnxruntime.so in onnxruntime wheel" >&2
-      exit 1
-    fi
-    cp "$FOUND_SO" "$ORT_SO"
-  fi
-fi
-
-if [[ "$STAGE_ORT" == "1" ]]; then
-  cat <<EOF
-One-time, so 'sift models download' works for Linux users who build from
-source (a packaged install already carries the library):
-
-  wrangler r2 object put "<model-mirror-bucket>/relic-sift/v1/linux-x64/libonnxruntime.so" \\
-    --file "$ORT_SO"
-
-The key must match relic-sift/src/models.rs (MIRROR_BASE + linux-x64/).
-EOF
-  exit 0
-fi
-
 # --- builds
 echo "==> flutter build linux --release"
 (cd "$APP_DIR" && flutter config --enable-linux-desktop >/dev/null && flutter build linux --release)
@@ -94,18 +48,10 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -a "$BUNDLE/." "$STAGE/"
 
-if [[ "$SKIP_SIFT" == "0" ]]; then
-  echo "==> cargo build sift + relic-cli (release)"
-  (cd "$ROOT" && cargo build --release -p relic-sift --bin sift)
-  (cd "$ROOT" && cargo build --release -p relic-cli --bin relic)
-  # sift sits beside relic_app (SiftSidecar.locate checks
-  # Platform.resolvedExecutable's dir first) and the runtime beside sift.
-  cp "$ROOT/target/release/sift" "$STAGE/sift"
-  cp "$ROOT/target/release/relic" "$STAGE/relic"
-  [[ -f "$ORT_SO" ]] || { echo "onnxruntime not found: $ORT_SO" >&2; exit 1; }
-  cp "$ORT_SO" "$STAGE/libonnxruntime.so"
-  chmod +x "$STAGE/sift" "$STAGE/relic"
-fi
+echo "==> cargo build relic-cli (release)"
+(cd "$ROOT" && cargo build --release -p relic-cli --bin relic)
+cp "$ROOT/target/release/relic" "$STAGE/relic"
+chmod +x "$STAGE/relic"
 
 # Relic writes its own launcher entry, icon and relic:// handler on first run
 # (platform/src/linux/desktop_entry_linux.dart), so the tarball needs no install
@@ -219,6 +165,4 @@ Publish steps (mirrors build_release.ps1):
      platforms block includes:
        "linux": { "url": "https://relic.space/download/linux" }
   3. deploy the website (push to main; .github/workflows/deploy-website.yml)
-
-Run with --stage-ort for the one-time model-mirror upload.
 EOF

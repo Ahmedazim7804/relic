@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["relic-core", "relic-sift", "relic-cli"]
+members = ["relic-core", "relic-cli"]
 
 [workspace.package]
 version = "0.1.0"

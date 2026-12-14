@@ -187,7 +187,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
     repo.captureText('mine alpha');
     repo.captureText('mine beta');
     final n = repo.all.length;
@@ -247,7 +246,6 @@ void main() {
     _wipeSandbox(sandbox);
     var repo = LocalDeskRepo();
     await repo.load();
-    repo.setMlEnrich(false);
     repo.captureText('held one');
     repo.captureText('held two');
     final n = repo.all.length;
@@ -263,7 +261,6 @@ void main() {
     repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
     expect(repo.mergeOfferCount, 0, reason: 'dismissal persisted');
     expect(repo.all, isEmpty, reason: 'still tucked away after a restart');
 
@@ -285,7 +282,6 @@ void main() {
     final repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
     repo.captureText('doomed one');
     repo.captureText('doomed two');
     final n = repo.all.length;
@@ -316,7 +312,6 @@ void main() {
     _wipeSandbox(sandbox);
     var repo = LocalDeskRepo();
     await repo.load();
-    repo.setMlEnrich(false);
     for (var i = 0; i < 4; i++) {
       repo.captureText('legacy item $i');
     }
@@ -336,7 +331,6 @@ void main() {
     repo = LocalDeskRepo();
     await repo.load();
     addTearDown(repo.dispose);
-    repo.setMlEnrich(false);
 
     // The two OLDEST are now held (hidden), and the offer keeps its size.
     expect(repo.mergeOfferCount, 2);

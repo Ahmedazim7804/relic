@@ -7,7 +7,7 @@ fixing, building). If you are here to *use* Relic's vault for a user, read
 ## This repo is the canonical source
 
 Everything Relic ships is built from this repository: the desktop/mobile app,
-the sync worker, the self-host server, the crypto package, the AI sidecar, and
+the sync worker, the self-host server, the crypto package, and
 the CLI. The maintainers keep a separate private repo for marketing, the
 website, and release signing — but **product code lands here first**. If you
 are a maintainer's agent, do not commit product changes anywhere else and
@@ -21,7 +21,6 @@ mirror them here later; that creates drift.
 | `worker/` | Cloudflare Worker sync API | `npm test` |
 | `selfhost/` | Self-hostable server (same worker, local adapters) | `npm run smoke` |
 | `crypto/` | Dart crypto package (Apache-2.0) | `dart test` |
-| `relic-sift/` | Rust on-device AI sidecar | `cargo test -p relic-sift` |
 | `relic-cli/` | Rust CLI | `cargo test -p relic-cli` |
 
 Full build instructions and toolchain pins: [`BUILD.md`](./BUILD.md). No build

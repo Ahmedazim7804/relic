@@ -14,13 +14,11 @@ class SearchTuningPanel extends StatelessWidget {
     super.key,
     required this.tuning,
     required this.shipped,
-    required this.model,
     required this.onClose,
   });
 
   final SearchTuning tuning;
   final Map<String, double> Function() shipped;
-  final String? model;
   final VoidCallback onClose;
 
   static const double height = 248;
@@ -51,14 +49,9 @@ class SearchTuningPanel extends StatelessWidget {
                           fontSize: 12,
                           fontWeight: FontWeight.w600)),
                   const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(model ?? 'no vectors yet',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: c.textFaint, fontSize: 11)),
-                  ),
+                  const Spacer(),
                   _Btn('Copy values', () {
                     final out = {
-                      'model': model,
                       for (final k in SearchTuning.knobs)
                         k.key: double.parse(now(k.key).toStringAsFixed(3)),
                       'changed': tuning.overrides.keys.toList(),

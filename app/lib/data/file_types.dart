@@ -3,7 +3,7 @@
 // Extension -> human file-type chips (category + format) and search aliases.
 // Used for friendly file tags and to make files findable by their type
 // ("blender", "3d", "photoshop"). Classification for *routing/extraction*
-// still happens in relic-sift by magic bytes; this map is display/search only.
+// this map is display/search only.
 
 /// One file extension's display chips and extra search terms.
 class FileType {

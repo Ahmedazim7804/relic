@@ -144,9 +144,8 @@ void main() {
       );
 
   test('a pulled page is on screen before the slow reads come back', () async {
-    // The account, the tombstones and the AI records all take their time. The
-    // item pull answers at once.
-    slow.addAll(['/account', '/tombstones', '/ai']);
+    // The account and the tombstones take their time. The item pull answers at once.
+    slow.addAll(['/account', '/tombstones']);
     final r = await repo();
     await r.loadLocal();
 
@@ -164,10 +163,8 @@ void main() {
         reason: 'the first publish must carry the pulled item');
     expect(answeredAtFirstPaint, isNot(contains('/tombstones')),
         reason: 'the item was shown before the tombstones answered');
-    expect(answeredAtFirstPaint, isNot(contains('/ai')),
-        reason: 'the item was shown before the AI records answered');
     expect(r.sync.kind, SyncKind.synced);
-    expect(answered, containsAll(['/account', '/tombstones', '/ai']),
+    expect(answered, containsAll(['/account', '/tombstones']),
         reason: 'the slow reads still complete within the pass');
   });
 
@@ -185,8 +182,6 @@ void main() {
     final beforePull = arrivals.take(pullAt).toSet();
     expect(beforePull, containsAll(['/account', '/tombstones']),
         reason: 'the account and tombstone reads were sent with the pull');
-    expect(arrivals.indexOf('/ai'), greaterThan(pullAt),
-        reason: 'AI records still come after the items they decorate');
     expect(r.all.map((x) => x.uid), ['fresh']);
     expect(r.sync.kind, SyncKind.synced);
   });

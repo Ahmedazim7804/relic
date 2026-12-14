@@ -24,7 +24,6 @@ import 'heuristic_tags.dart';
 import 'net.dart';
 import 'personal_store.dart';
 import 'pull_walk.dart';
-import 'query_encoder.dart';
 import 'recovery.dart';
 import 'relic_db.dart';
 import 'repo.dart';
@@ -373,44 +372,6 @@ class WorkerRepo implements RelicRepo {
   int _matchCount = 0;
   static const int _searchPool = 150; // skip the hybrid refine above this
 
-  // Semantic search. The phone runs no model over the items: their vectors
-  // arrive from a desktop inside AI records, and the host plugs in an encoder
-  // for the query side (see [queryEncoder]). The map holds, per uid, the
-  // unit-length chunks of every stored vector that lives in the encoder's
-  // space. A record from another model is left out: comparing across spaces
-  // gives noise, and the lexical legs still cover the item.
-  final Map<String, List<Float32List>> _vecByUid = {};
-  QueryEncoder? _queryEncoder;
-  bool _semanticSearch = true;
-  // Bumped by every query run. An embed that finishes under an older number
-  // belongs to a query the user has already typed past, and is dropped.
-  int _semGen = 0;
-  Timer? _semDebounce;
-  Timer? _encoderIdle;
-
-  /// How long a keystroke has to stand before the query is embedded. Typing
-  /// the next letter cancels the wait, so a word costs one embed, not five.
-  Duration semanticDebounce = const Duration(milliseconds: 150);
-
-  /// How long after the last search the encoder is asked to let its model go.
-  Duration encoderIdleUnload = const Duration(seconds: 60);
-
-  /// Floors by encoder [QueryEncoder.name], for encoders whose output needs
-  /// a different cut from their space's default. A distilled student that
-  /// writes into the ft2 space scores a little lower across the board than
-  /// the teacher, so it will want its own entry here, measured on the search
-  /// benchmark. The MiniLM student's 0.23 is where its scores match ft2's
-  /// 0.22 (p95 of all unrelated pairs 0.234, median true match 0.601, on
-  /// 8,644 held-out searches).
-  static const Map<String, double> semanticFloorByEncoder = {
-    'q-minilm-l6-d2': 0.23,
-  };
-
-  /// The floor for [enc]: its own entry, else its space's, else null, which
-  /// means no semantic leg at all. A floor nobody measured is not a guess.
-  static double? semanticFloorFor(QueryEncoder enc) =>
-      semanticFloorByEncoder[enc.name] ?? semanticFloorBySpace[enc.space];
-
   SyncState _sync = const SyncState(SyncKind.offline);
   AccountInfo? _account;
   List<WaitingCopy> _waiting = const [];
@@ -425,15 +386,7 @@ class WorkerRepo implements RelicRepo {
   /// The pull in progress, kept between passes so a page that failed is
   /// asked for again where the walk left off. Null once a pull is over.
   PullWalk? _walk;
-  int _aiCursor = 0; // max AI-record ai_at pulled
 
-  // AI records (generated titles + tags) from the account's desktops. This
-  // device is a pure consumer: phones never run the models, so it only ever
-  // pulls these, never claims work and never publishes. Kept as raw envelopes
-  // like `_envByUid` so the account-switch cache guard covers them for free —
-  // another account's records simply fail to decrypt.
-  final Map<String, Map<String, dynamic>> _aiEnvByUid = {};
-  final Map<String, AiRecord> _aiByUid = {};
   Map<String, dynamic>? _keyparams; // cached so the key can be unwrapped offline
   bool _cacheLoaded = false;
 
@@ -543,9 +496,6 @@ class WorkerRepo implements RelicRepo {
     // the desktop gates. The ranking is pure SQLite here (no ML), so it runs
     // synchronously.
     final s = search.trim();
-    // Any run supersedes a semantic answer still in flight for the last one.
-    _semGen++;
-    _semDebounce?.cancel();
     final skipHybrid = sort != SortMode.relevance ||
         s.length < 2 ||
         RegExp(r'tag:\S+|(^|\s)(kind|is|has):\S+')
@@ -560,12 +510,6 @@ class WorkerRepo implements RelicRepo {
           createdBefore: createdBefore,
           factorsFor: _personalFactorsFor(s),
           broad: broad);
-      // The lexical answer is on screen from here. The semantic leg is a
-      // second step that re-publishes when it lands, as on the desktop.
-      // Below three characters a query embedding is noise.
-      if (s.length >= 3) {
-        _scheduleSemantic(s, scope, createdAfter, createdBefore, broad: broad);
-      }
     }
     _refreshWindow();
   }
@@ -582,172 +526,6 @@ class WorkerRepo implements RelicRepo {
         return const <String, double>{};
       }
     };
-  }
-
-  // --- semantic search (vectors from AI records, a pluggable encoder) ------
-
-  /// The encoder that turns a query into a vector. Null until the host plugs
-  /// one in; without it search is lexical only. Setting it, or swapping it
-  /// for one in another space, re-reads every stored vector against the new
-  /// space and re-runs the active search.
-  QueryEncoder? get queryEncoder => _queryEncoder;
-  set queryEncoder(QueryEncoder? e) {
-    if (identical(e, _queryEncoder)) return;
-    _encoderIdle?.cancel();
-    _queryEncoder = e;
-    _rebuildVectors();
-    _rerunActiveQuery();
-  }
-
-  /// The user's switch for the semantic leg. Off: results equal the lexical
-  /// ranking exactly, and the encoder is never asked to load.
-  bool get semanticSearch => _semanticSearch;
-  set semanticSearch(bool on) {
-    if (on == _semanticSearch) return;
-    _semanticSearch = on;
-    _rerunActiveQuery();
-  }
-
-  /// Whether a search right now would get a semantic leg: the switch is on,
-  /// an encoder is plugged in and ready, it has a measured floor, and
-  /// at least one item has a vector in that space. For the About page and
-  /// logs.
-  bool get semanticSearchActive {
-    final enc = _queryEncoder;
-    return _semanticSearch &&
-        enc != null &&
-        enc.ready &&
-        semanticFloorFor(enc) != null &&
-        _vecByUid.isNotEmpty;
-  }
-
-  /// How many items carry a vector the current encoder can compare against.
-  int get usableVectorCount => _vecByUid.length;
-
-  /// How many items carry a vector at all, in any space. Next to
-  /// [usableVectorCount] this says whether a gap is "no encoder" or "the
-  /// desktop has not embedded them yet".
-  int get storedVectorCount =>
-      _aiByUid.values.where((r) => r.vec != null).length;
-
-  void _rerunActiveQuery() {
-    if (!_indexReady || _query.trim().isEmpty) return;
-    _runQuery();
-    _changes.value++;
-  }
-
-  /// Read [uid]'s stored vector into [_vecByUid] when it lives in the
-  /// encoder's space, else drop whatever was there.
-  void _noteVectors(String uid) {
-    final v = _aiByUid[uid]?.vec;
-    final enc = _queryEncoder;
-    if (enc == null || v == null || v.model != enc.space || v.chunks.isEmpty) {
-      _vecByUid.remove(uid);
-      return;
-    }
-    _vecByUid[uid] = [for (var i = 0; i < v.chunks.length; i++) v.chunk(i)];
-  }
-
-  void _rebuildVectors() {
-    _vecByUid.clear();
-    if (_queryEncoder == null) return;
-    for (final uid in _aiByUid.keys) {
-      _noteVectors(uid);
-    }
-  }
-
-  /// Start the semantic leg for the query the lexical legs just answered.
-  ///
-  /// Waits out the debounce, embeds the query, ranks the stored vectors by
-  /// cosine, fuses that list with the lexical legs and publishes. Every step
-  /// checks the generation first, so a slow embed for a query the user has
-  /// moved past changes nothing.
-  void _scheduleSemantic(
-      String s, Scope scope, int? createdAfter, int? createdBefore,
-      {bool broad = false}) {
-    final enc = _queryEncoder;
-    if (enc == null || !_semanticSearch || _vecByUid.isEmpty || !enc.ready) {
-      return;
-    }
-    final floor = semanticFloorFor(enc);
-    if (floor == null) return; // nobody has measured a floor for it
-    final gen = _semGen;
-    _semDebounce = Timer(semanticDebounce, () async {
-      if (gen != _semGen) return;
-      _touchEncoder();
-      Float32List? qv;
-      try {
-        qv = await enc.embed(s);
-      } catch (_) {
-        qv = null; // the contract says never throw; be safe anyway
-      }
-      if (qv == null || gen != _semGen) return;
-      final db = _index;
-      if (db == null || !_indexReady) return;
-      // FTS and trigram are scope and date filtered in SQL; this leg is not,
-      // so filter here. Vault scope before the top-K cut, so a strong vault
-      // match is not pushed out by unpromoted neighbours.
-      var sem = _cosineTopK(qv, floor, _searchPool,
-          allow: scope == Scope.vault ? db.promotedUids() : null);
-      if (createdAfter != null || createdBefore != null) {
-        sem = db.filterByDate(sem, createdAfter, createdBefore);
-      }
-      if (sem.isEmpty) return; // the lexical answer stands
-      final fused = db.lexicalHybridUids(s, scope,
-          createdAfter: createdAfter,
-          createdBefore: createdBefore,
-          factorsFor: _personalFactorsFor(s),
-          sem: sem,
-          broad: broad);
-      if (gen != _semGen || fused == null) return;
-      _hybridUids = fused;
-      _refreshWindow();
-      _changes.value++;
-      _touchEncoder();
-    });
-  }
-
-  /// Top [k] uids by cosine against [q], best chunk wins. Both sides are
-  /// unit length, so cosine is the dot product. Anything under [floor] is
-  /// not a match at all. Only items that are actually here count (a record
-  /// can land before its relic), and [allow] narrows further. Ties break on
-  /// uid so the order is stable from one refresh to the next.
-  List<String> _cosineTopK(Float32List q, double floor, int k,
-      {Set<String>? allow}) {
-    final scored = <MapEntry<String, double>>[];
-    for (final e in _vecByUid.entries) {
-      final uid = e.key;
-      if (!_envByUid.containsKey(uid)) continue;
-      if (allow != null && !allow.contains(uid)) continue;
-      var best = -1.0;
-      for (final v in e.value) {
-        if (v.length != q.length) continue;
-        var dot = 0.0;
-        for (var i = 0; i < v.length; i++) {
-          dot += q[i] * v[i];
-        }
-        if (dot > best) best = dot;
-      }
-      if (best >= floor) scored.add(MapEntry(uid, best));
-    }
-    scored.sort((a, b) {
-      final c = b.value.compareTo(a.value);
-      return c != 0 ? c : a.key.compareTo(b.key);
-    });
-    return [for (final e in scored.take(k)) e.key];
-  }
-
-  /// Re-arm the idle unload. After [encoderIdleUnload] without a search the
-  /// encoder is told to let its model go, so a big one does not sit in a
-  /// phone's memory between searches.
-  void _touchEncoder() {
-    _encoderIdle?.cancel();
-    _encoderIdle = Timer(encoderIdleUnload, () {
-      _encoderIdle = null;
-      final enc = _queryEncoder;
-      if (enc == null) return;
-      unawaited(enc.unload().catchError((_) {}));
-    });
   }
 
   @override
@@ -814,13 +592,6 @@ class WorkerRepo implements RelicRepo {
       // re-prepares ~8 statements per relic, which measured 6.1s building this
       // index on a real vault at launch.
       db.bulkLoad(_items, haveBlob: (r) => localImagePath(r) != null);
-      // bulkLoad rebuilds every index row from the relics alone, so the
-      // attachment text a desktop sent us has to be written back on top or a
-      // full rebuild would quietly drop it from search.
-      for (final e in _aiByUid.entries) {
-        final att = e.value.att;
-        if (att != null && att.isNotEmpty) db.setAttachmentText(e.key, att);
-      }
       _index?.dispose();
       _index = db;
       _refreshWindow();
@@ -833,12 +604,6 @@ class WorkerRepo implements RelicRepo {
     if (_indexBuilding) _indexDirty.add(r.uid); // replayed onto the new db
     try {
       _index?.upsert(r, haveBlob: localImagePath(r) != null);
-      // Attachment text is a column on the index row, not a field on the Relic,
-      // so an upsert leaves it behind and it has to be written back. A phone
-      // has no extractor of its own, so this copy from a desktop is the only
-      // one it will ever have.
-      final att = _aiByUid[r.uid]?.att;
-      if (att != null && att.isNotEmpty) _index?.setAttachmentText(r.uid, att);
     } catch (_) {}
   }
 
@@ -889,12 +654,6 @@ class WorkerRepo implements RelicRepo {
           haveBlob: (r) => localImagePath(r) != null,
           derived: derived,
         );
-        // Attachment text is a column on the index row, not a field on the
-        // Relic, so an upsert leaves it behind and it has to be written back.
-        for (final r in part) {
-          final att = _aiByUid[r.uid]?.att;
-          if (att != null && att.isNotEmpty) db.setAttachmentText(r.uid, att);
-        }
       } catch (_) {}
       if (i + slice < rows.length) {
         await Future<void>.delayed(Duration.zero);
@@ -998,14 +757,6 @@ class WorkerRepo implements RelicRepo {
   bool get snippets => false;
 
   @override
-  // The local labeler is desktop-only, so nothing here is ever provisional.
-  Set<String> get provisionalTags => const {};
-
-  /// Uids whose on-device analysis pass (tags, OCR, generated title) is queued
-  /// or running, so the UI can show a spinner instead of a bare row. Empty
-  /// everywhere the local pipeline doesn't run.
-  @override
-  Set<String> get analyzingUids => const {};
   @override
   bool get syncEnabled => true; // mobile: a live repo means connected
   // Mobile connects one account per install; the desktop switch-and-hold-back
@@ -1423,7 +1174,6 @@ class WorkerRepo implements RelicRepo {
 
       // AI records last, so an item that arrived in this same pass gets its
       // generated title now rather than a cycle later.
-      if (await _pullAiRecords()) changed = true;
 
       if (changed) _publish();
       // A bind with no cache behind it (a reconnect, a new phone) reaches
@@ -1549,9 +1299,6 @@ class WorkerRepo implements RelicRepo {
       if (d > tmax) tmax = d;
       final uid = t['uid'] as String;
       // The AI record dies with its relic, as it does on the server.
-      _aiEnvByUid.remove(uid);
-      _aiByUid.remove(uid);
-      _vecByUid.remove(uid);
       if (_envByUid.remove(uid) != null) {
         _items.removeWhere((x) => x.uid == uid);
         _indexDelete(uid);
@@ -1567,7 +1314,7 @@ class WorkerRepo implements RelicRepo {
   /// an item, so a pass that changed none of it can skip the write.
   String _cacheStamp() {
     final a = _account;
-    return '$_cursor|$_tombCursor|$_aiCursor|${_outbox.length}|'
+    return '$_cursor|$_tombCursor|${_outbox.length}|'
         '${_blobOutbox.length}|${a?.tier}|${a?.usedBytes}|${a?.quotaBytes}|'
         '${a?.vaultCount}|${a?.vaultCap}|${a?.historyCount}|${a?.historyCap}|'
         '${a?.evictedCount}|${a?.devicesCap}';
@@ -1611,128 +1358,16 @@ class WorkerRepo implements RelicRepo {
       final env = fresh[i];
       if (r == null || !_wantsEnv(env)) continue;
       _envByUid[r.uid] = env;
-      // A relic update replaces the decrypted row wholesale, and the generated
-      // title lives only in that row (never in the envelope), so it has to be
-      // folded back in or an unrelated edit on another device would silently
-      // strip the title off this one.
-      final merged = _withAiRecord(r);
       final at = _items.indexWhere((x) => x.uid == r.uid);
       if (at >= 0) {
-        _items[at] = merged;
+        _items[at] = r;
       } else {
-        _items.add(merged);
+        _items.add(r);
       }
-      landed.add(merged);
+      landed.add(r);
     }
     await _indexUpsertMany(landed);
     return landed.isNotEmpty;
-  }
-
-  /// [r] with its AI record folded in, if one is here. Returns [r] itself
-  /// when there is nothing to fold, so callers can tell by identity.
-  ///
-  /// Content carries the extracted text a desktop read out of the item. A
-  /// phone will never produce it, so this is the only way a screenshot ends
-  /// up searchable by the words inside it here.
-  Relic _withAiRecord(Relic r) {
-    final rec = _aiByUid[r.uid];
-    if (rec == null) return r;
-    // Suppression is desktop-only local state, so there is nothing to filter
-    // out here; the user's own title still outranks the generated one.
-    final m = mergeAiRecord(cur: r, rec: rec, suppressed: const {});
-    if (m.tags.length == r.tags.length &&
-        m.title == r.title &&
-        m.content == r.content) {
-      return r;
-    }
-    return r.copyWith(tags: m.tags, title: m.title, content: m.content);
-  }
-
-  /// Fold these uids' AI records into their in-memory relics, where both
-  /// halves are here, and reindex what changed. Returns whether anything did.
-  ///
-  /// Safe to call at any time: records and relics arrive on independent
-  /// cursors, so either order is normal, and a record whose relic has not
-  /// landed yet simply waits for [_absorbEnvelopes] to fold it in.
-  Future<bool> _applyAiRecords(Iterable<String> uids) async {
-    final touched = <Relic>[];
-    for (final uid in uids) {
-      final rec = _aiByUid[uid];
-      if (rec == null) continue;
-      final i = _items.indexWhere((x) => x.uid == uid);
-      if (i < 0) continue;
-      final cur = _items[i];
-      final merged = _withAiRecord(cur);
-      if (identical(merged, cur)) {
-        // Nothing on the relic itself changed, but the record may still carry
-        // attachment text, which lives on the index row rather than the relic,
-        // so the row is rewritten to pick it up.
-        final att = rec.att;
-        if (att != null && att.isNotEmpty) touched.add(cur);
-        continue;
-      }
-      _items[i] = merged;
-      touched.add(merged);
-    }
-    await _indexUpsertMany(touched);
-    return touched.isNotEmpty;
-  }
-
-  /// Pull the generated titles and tags the account's desktops produced.
-  ///
-  /// This is the half of the feature that matters on a phone. The models will
-  /// never run here, so without this pull a vaulted screenshot shows up
-  /// untitled forever even though a desktop already named it.
-  Future<bool> _pullAiRecords() async {
-    if (_mk == null) return false;
-    var changed = false;
-    try {
-      var maxAt = _aiCursor;
-      String? cursor;
-      do {
-        final r = await http.get(
-          Uri.parse(_u('/ai')).replace(queryParameters: {
-            'since': '$_aiCursor',
-            'limit': '500',
-            'cursor': ?cursor,
-          }),
-          headers: _headers,
-        ).timeout(kNetTimeout);
-        if (r.statusCode != 200) return changed;
-        final body = jsonDecode(r.body) as Map<String, dynamic>;
-        final items = (body['items'] as List).cast<Map<String, dynamic>>();
-        for (final env in items) {
-          final at = (env['ai_at'] as num).toInt();
-          if (at > maxAt) maxAt = at;
-        }
-        if (await _absorbAiEnvelopes(items)) changed = true;
-        cursor = body['next_cursor'] as String?;
-      } while (cursor != null);
-      // Same off-by-one guard the relic cursor uses, so a record written in the
-      // same second as the cursor is not skipped.
-      if (maxAt - 1 > _aiCursor) _aiCursor = maxAt - 1;
-    } catch (_) {
-      return changed;
-    }
-    return changed;
-  }
-
-  /// Open a batch of AI record envelopes off the UI isolate and apply them.
-  Future<bool> _absorbAiEnvelopes(List<Map<String, dynamic>> envs) async {
-    final mk = _mk;
-    if (mk == null || envs.isEmpty) return false;
-    final opened = await openAiEnvelopes(mk, envs);
-    final landed = <String>[];
-    for (final env in envs) {
-      final uid = env['uid'] as String;
-      final p = opened[uid];
-      if (p == null) continue; // not ours to read, or tampered with
-      _aiEnvByUid[uid] = env;
-      _aiByUid[uid] = AiRecord.fromWire(env, p);
-      _noteVectors(uid);
-      landed.add(uid);
-    }
-    return _applyAiRecords(landed);
   }
 
   // --- test hooks (the pull/outbox plumbing is private; there is no offline
@@ -1750,12 +1385,6 @@ class WorkerRepo implements RelicRepo {
   /// Write the cache file now, as the end of a sync pass would.
   @visibleForTesting
   Future<void> debugSaveCache() => _saveCache();
-
-  /// Feed one AI record in, as a pull would. There is no offline network seam,
-  /// so the consumer path is driven directly.
-  @visibleForTesting
-  Future<bool> debugAbsorbAiEnv(Map<String, dynamic> env) =>
-      _absorbAiEnvelopes([env]);
 
   /// Rebuild the search index from scratch, as a relaunch does.
   @visibleForTesting
@@ -1811,19 +1440,10 @@ class WorkerRepo implements RelicRepo {
       }
       _cursor = (j['cursor'] as num?)?.toInt() ?? 0;
       _tombCursor = (j['tombCursor'] as num?)?.toInt() ?? 0;
-      _aiCursor = (j['aiCursor'] as num?)?.toInt() ?? 0;
       _keyparams = (j['keyparams'] as Map?)?.cast<String, dynamic>();
       for (final e in (j['items'] as List? ?? const [])) {
         final env = (e as Map).cast<String, dynamic>();
         _envByUid[env['uid'] as String] = env;
-      }
-      // Cached alongside the relics because the AI cursor is cached too: on a
-      // relaunch the pull starts past these records, so if they were not kept
-      // every generated title would vanish until something happened to
-      // re-publish it.
-      for (final e in (j['aiItems'] as List? ?? const [])) {
-        final env = (e as Map).cast<String, dynamic>();
-        _aiEnvByUid[env['uid'] as String] = env;
       }
       for (final o in (j['outbox'] as List? ?? const [])) {
         _outbox.add((o as Map).cast<String, dynamic>());
@@ -1862,23 +1482,6 @@ class WorkerRepo implements RelicRepo {
     final envs = _envByUid.values.toList();
     for (final r in await openRelicEnvelopes(mk, envs)) {
       if (r != null) _items.add(r);
-    }
-    // Generated titles, folded in before the first paint. The relic envelope
-    // never carries them, so without this pass a relaunch would show every
-    // desktop-titled item untitled until the next successful pull.
-    _aiByUid.clear();
-    final aiEnvs = _aiEnvByUid.values.toList();
-    final opened = await openAiEnvelopes(mk, aiEnvs);
-    for (final env in aiEnvs) {
-      final uid = env['uid'] as String;
-      final p = opened[uid];
-      if (p != null) _aiByUid[uid] = AiRecord.fromWire(env, p);
-    }
-    _rebuildVectors();
-    // The merge alone: the index is rebuilt from _items just below, so there
-    // is no row to write yet.
-    for (var i = 0; i < _items.length; i++) {
-      _items[i] = _withAiRecord(_items[i]);
     }
     _items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
     BootTrace.mark('relics decrypted');
@@ -2037,10 +1640,8 @@ class WorkerRepo implements RelicRepo {
         'account': _personalAcct, // owner stamp — see _loadCache's guard
         'cursor': _cursor,
         'tombCursor': _tombCursor,
-        'aiCursor': _aiCursor,
         'keyparams': _keyparams,
         'items': _envByUid.values.toList(),
-        'aiItems': _aiEnvByUid.values.toList(),
         'outbox': List<Map<String, dynamic>>.of(_outbox),
         'blobOutbox': List<String>.of(_blobOutbox),
         if (_account != null)
@@ -2068,9 +1669,6 @@ class WorkerRepo implements RelicRepo {
   Future<void> destroyLocalCache() async {
     _items.clear();
     _envByUid.clear();
-    _aiEnvByUid.clear();
-    _aiByUid.clear();
-    _vecByUid.clear();
     _outbox.clear();
     _blobOutbox.clear();
     _account = null; // cached plan/storage belongs to the account being dropped
@@ -2078,7 +1676,6 @@ class WorkerRepo implements RelicRepo {
     _cursor = 0;
     _walk = null;
     _tombCursor = 0;
-    _aiCursor = 0;
     _keyparams = null;
     try {
       final f = await _cacheFile();
@@ -2468,7 +2065,6 @@ class WorkerRepo implements RelicRepo {
   void _deleteLocal(Relic r) {
     _items.removeWhere((x) => x.uid == r.uid);
     _envByUid.remove(r.uid);
-    _vecByUid.remove(r.uid); // its record stays, in case of an Undo
     _indexDelete(r.uid);
     try {
       _personal?.deleteUid(r.uid); // forget its learned-ranking rows too
@@ -2554,7 +2150,6 @@ class WorkerRepo implements RelicRepo {
     }
     _items.insert(0, restored);
     _items.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-    _noteVectors(restored.uid); // the record outlived the delete, so can this
     await _push(restored); // re-seal, re-queue the put, reindex + save + flush
   }
 

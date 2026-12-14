@@ -1,7 +1,7 @@
 //! Deterministic classification (SPEC §5): kind from magic bytes, subtype
 //! tags from cheap heuristics. Rule-based only — runs client-side, costs
 //! nothing, and behaves identically on every platform. AI classification is
-//! explicitly out of scope here (future sift pipeline).
+//! explicitly out of scope here.
 
 use std::sync::LazyLock;
 

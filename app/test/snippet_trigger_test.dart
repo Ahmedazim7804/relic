@@ -31,7 +31,6 @@ void main() {
   }) async {
     final repo = LocalDeskRepo();
     await repo.load();
-    repo.setMlEnrich(false);
     repo.captureText('88-1234567');
     await Future<void>.delayed(const Duration(milliseconds: 10));
     final snip = repo.all.firstWhere((r) => r.content == '88-1234567');

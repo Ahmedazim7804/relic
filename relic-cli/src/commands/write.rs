@@ -1,6 +1,6 @@
 //! Write commands: add, tag, edit, promote/unpromote, copy, import. Writes go
 //! into the app's local DB + sync queue (`pending_ops`); the running app uploads
-//! blobs, pushes to the Worker, and enriches new relics with ML.
+//! blobs, and pushes to the Worker.
 
 use std::io::Read;
 

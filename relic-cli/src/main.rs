@@ -1,6 +1,6 @@
 //! relic — a thin, agent-facing shim over the Relic desktop app's on-device
 //! vault. Reads and writes the app's local plaintext SQLite + blob cache
-//! directly (no crypto/keys/network); the app handles sync and ML enrichment.
+//! directly (no crypto/keys/network); the app handles sync.
 
 mod app_db;
 mod app_paths;

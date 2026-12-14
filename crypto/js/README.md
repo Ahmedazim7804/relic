@@ -10,7 +10,7 @@ Relic has three independent implementations of the same wire format:
 | Implementation | Where it runs | Source |
 |---|---|---|
 | Dart | the desktop + mobile app | `crypto/` (Apache-2.0 package) |
-| Rust | `relic-core` / `relic-sift` / `relic-cli` | `relic-core/` |
+| Rust | `relic-core` / `relic-cli` | `relic-core/` |
 | JavaScript | the hosted web vault, in your browser | this directory |
 
 All three are byte-verified against the same pinned test vectors. See

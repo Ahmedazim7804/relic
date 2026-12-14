@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/de173215-3d6e-495c-981f-de611491831c
 
 ## What it is
 
-- **Open source.** The apps, the sync server, the on-device AI and the CLI are
+- **Open source.** The apps, the sync server and the CLI are
   AGPL-3.0, and the encryption package is Apache-2.0. All of it builds from this
   repository with no secret of ours. One exception: QR pairing on Android uses
   Google ML Kit (see [`SECURITY.md`](./SECURITY.md)).
@@ -31,9 +31,6 @@ https://github.com/user-attachments/assets/de173215-3d6e-495c-981f-de611491831c
 - **End-to-end encrypted.** Everything is encrypted on your device before it
   syncs, with a key that comes from your passphrase. A server only ever holds
   ciphertext. The ciphers and parameters are in [`SECURITY.md`](./SECURITY.md).
-- **On-device AI.** Reading text in screenshots, tagging images, naming items
-  and search by meaning all run on your device. Nothing is sent off the device
-  for this.
 - **Sync is optional.** Turn it on and pick where it syncs:
   [Relic Cloud](https://relic.space) or a server you run yourself. Both run the
   same code in this repo, and neither can read anything.
@@ -130,10 +127,8 @@ flowchart LR
     direction TB
     app["Relic app<br/>(Flutter: Windows, macOS, Linux, Android, iPhone)"]
     db[("Local SQLite<br/>plaintext + FTS index")]
-    sift["relic-sift<br/>on-device AI sidecar"]
     cli["relic-cli<br/>agent access"]
     app --- db
-    app --- sift
     cli --- db
   end
 
@@ -159,15 +154,13 @@ the server needs to order and page them, listed field by field in
 
 ```
 app/            Flutter client: Windows, macOS, Linux, Android, iPhone
-relic-sift/     on-device AI: classification, OCR, labeling, embeddings
 worker/         Cloudflare Worker sync server (this is what Relic Cloud runs)
 selfhost/       the same worker on plain Node + SQLite + local disk
 relic-core/     Rust core types, deterministic classification, FTS reference
 relic-cli/      agent-facing CLI over the local vault, plus its embedded skill
-relic-voice/    on-device dictation (Windows Voice)
 crypto/         Apache-2.0 client crypto: Dart package + the JS implementation
 docs/           SPEC.md and the contract docs (crypto, wire format, API)
-Cargo.toml      Rust workspace (core, sift, cli)
+Cargo.toml      Rust workspace (core, cli)
 bucket/         Scoop manifest
 scripts/        build and release helpers
 codemagic.yaml  macOS/iOS cloud build lane (no secrets in-tree)
@@ -205,8 +198,7 @@ copied. See [`SECURITY.md`](./SECURITY.md) and
 [`docs/wire-format.md`](./docs/wire-format.md).
 
 **Does the app send telemetry?** No analytics or crash-reporting SDKs are linked
-into the client. The app checks for updates and downloads its AI models on
-first run; neither request carries anything you copied.
+into the client. The app runs no AI models and downloads none.
 
 **Is Relic free?** The app is free, and self-hosting the sync server is free
 forever. Relic Cloud sync has free and paid plans.
@@ -227,7 +219,7 @@ from the code: [`TRADEMARK.md`](./TRADEMARK.md).
 
 ## License
 
-[GNU AGPL-3.0](./LICENSE) for the app, the AI sidecar, the server, the CLI, and
+[GNU AGPL-3.0](./LICENSE) for the app, the server, the CLI, and
 the core. You are free to run, study, modify, and self-host all of it. The
 AGPL's network copyleft means anyone who offers a modified version of this
 server as a service has to share their changes under the same license. It is the

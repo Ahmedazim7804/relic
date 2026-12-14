@@ -685,28 +685,7 @@ void main() {
     expect(db.queryPage('it ticket', Scope.all, 10, 0).single.uid, 'it1');
   });
 
-  group('chunked vectors (v7)', () {
-    test('upsertVectors round-trips chunk rows and replaces atomically', () {
-      final db = RelicDb.memory();
-      addTearDown(db.dispose);
-      db.upsertVectors('u1', [
-        [1.0, 0.0],
-        [0.0, 1.0],
-        [0.5, 0.5],
-      ]);
-      expect(db.vectorCount, 1); // distinct uids, not rows
-      var rows = db.allVectors();
-      expect(rows.length, 3);
-      expect(rows.map((r) => r.chunk).toList(), [0, 1, 2]);
-      expect(rows.first.vec, [1.0, 0.0]);
-
-      // Re-upsert with a single vector → old chunks fully replaced.
-      db.upsertVector('u1', [0.9, 0.1]);
-      rows = db.allVectors();
-      expect(rows.length, 1);
-      expect(rows.single.chunk, 0);
-    });
-
+  group('vault allow-set', () {
     test('promotedUids returns the vault allow-set', () {
       final db = RelicDb.memory();
       addTearDown(db.dispose);
@@ -722,7 +701,7 @@ void main() {
     final path = '${dir.path}${Platform.pathSeparator}relics.db';
 
     // Seed a real DB, then hand-revert it to the pre-v7 shape: 3-column FTS,
-    // uid-keyed vectors, user_version = 6.
+    // and the old AI vectors table, user_version = 6.
     final seeded = RelicDb.open(path);
     seeded.upsert(_mk('r1', content: 'Total \$41.20', tags: ['receipt']));
     seeded.dispose();
@@ -730,7 +709,7 @@ void main() {
     raw.execute('DROP TABLE relics_fts');
     raw.execute('''CREATE VIRTUAL TABLE relics_fts USING fts5(
         uid UNINDEXED, body, tags, tokenize = 'porter unicode61');''');
-    raw.execute('DROP TABLE vectors');
+    raw.execute('DROP TABLE IF EXISTS vectors');
     raw.execute('''CREATE TABLE vectors (
         uid TEXT PRIMARY KEY, dim INTEGER NOT NULL, vec BLOB NOT NULL);''');
     raw.execute('INSERT INTO vectors (uid, dim, vec) VALUES (?,?,?)', [
@@ -744,15 +723,14 @@ void main() {
     // Reopen → the v7 migration must run.
     final db = RelicDb.open(path);
     addTearDown(db.dispose);
-    // Old vector preserved as chunk 0 of the new (uid, chunk) key.
-    final vecs = db.allVectors();
-    expect(vecs.single.uid, 'r1');
-    expect(vecs.single.chunk, 0);
-    expect(vecs.single.vec, [0.5, 0.25]);
     // FTS rebuilt with the aux column: synonym search works post-migration.
     expect(db.countMatching('invoice', Scope.all), 1);
     final check = sqlite3.open(path);
     addTearDown(check.dispose);
+    // The removed AI's tables are dropped from existing vaults.
+    expect(
+        check.select("SELECT 1 FROM sqlite_master WHERE name = 'vectors'"),
+        isEmpty);
     // The chain runs to the CURRENT latest version (v8-v10 reconcile stale
     // detector tags on the way, v11 splits the named FTS column, v12 repairs
     // byte_size on formatted rows).
@@ -1561,8 +1539,6 @@ void main() {
       db.upsert(_mk('h2', content: 'another alpaca scrap', createdAt: 200));
       db.upsert(_mk('v1',
           content: 'kept alpaca treasure', promoted: true, createdAt: 300));
-      db.upsertVector('h1', [1.0, 0.0]);
-      db.upsertVector('v1', [0.0, 1.0]);
       db.recordQueryPick('alpaca note', 'h1', 400);
       db.recordContextPick('chrome', 'h1', ['url'], 400);
 
@@ -1574,8 +1550,6 @@ void main() {
       expect(db.countUnpromoted(), 0);
       // FTS finds only the survivor.
       expect(db.countMatching('alpaca', Scope.all), 1);
-      expect(db.hasVector('h1'), isFalse);
-      expect(db.hasVector('v1'), isTrue);
       // query_memory rows for cleared uids are gone.
       expect(db.rankFactors(['h1'], query: 'alpaca note', now: 500), isEmpty);
       // context uid rows are gone, but tag rows survive (class-level) and
@@ -1639,20 +1613,6 @@ void main() {
       expect(res.orphanBlobKeys, isEmpty);
       expect(db.pendingCount(), 0);
       expect(db.updatedAtOf('v1'), isNotNull);
-    });
-
-    test('countNeedingEnrich follows setEnrichLevel', () {
-      final db = RelicDb.memory();
-      addTearDown(db.dispose);
-      db.upsert(_mk('a', content: 'x'));
-      db.upsert(_mk('b', content: 'y'));
-      expect(db.countNeedingEnrich(3), 2);
-      db.setEnrichLevel('a', 3);
-      expect(db.countNeedingEnrich(3), 1);
-      expect(db.countNeedingEnrich(1), 1, reason: 'b is still level 0');
-      db.setEnrichLevel('b', 1);
-      expect(db.countNeedingEnrich(1), 0);
-      expect(db.countNeedingEnrich(3), 1);
     });
 
     test('unpromotedOlderThan: strict cutoff, vault immune', () {

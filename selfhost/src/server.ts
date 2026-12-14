@@ -121,8 +121,7 @@ const server = http.createServer(async (nreq, nres) => {
       const method = request.method;
       if (
         (method === "PUT" && pathname.match(/^\/relic\/[A-Za-z0-9-]+$/)) ||
-        (method === "DELETE" && pathname.match(/^\/relic\/[A-Za-z0-9-]+$/)) ||
-        (method === "PUT" && pathname.match(/^\/ai\/[A-Za-z0-9-]+$/))
+        (method === "DELETE" && pathname.match(/^\/relic\/[A-Za-z0-9-]+$/))
       ) {
         const auth = nreq.headers["authorization"];
         if (auth && auth.startsWith("Bearer ")) {

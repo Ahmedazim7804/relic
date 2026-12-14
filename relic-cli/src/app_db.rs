@@ -247,9 +247,7 @@ impl AppDb {
 
     // --- writes (mirror the app's upsert / deleteAndQueue) ---
 
-    /// Insert or update a relic plus its FTS + trigram rows, atomically. New
-    /// inserts get `enrich_level = 0` (column default) so the app's background
-    /// enrichment upgrades their tags/OCR/vector on its next run.
+    /// Insert or update a relic plus its FTS + trigram rows, atomically.
     ///
     /// `rich` (the app's HTML/RTF flavors) is cleared, never carried. The CLI
     /// never produces formatting, and an edit here would otherwise leave the
@@ -339,7 +337,6 @@ impl AppDb {
         tx.execute("DELETE FROM relics WHERE uid = ?1", [uid])?;
         tx.execute("DELETE FROM relics_fts WHERE uid = ?1", [uid])?;
         tx.execute("DELETE FROM relics_tri WHERE uid = ?1", [uid])?;
-        tx.execute("DELETE FROM vectors WHERE uid = ?1", [uid])?;
         tx.commit()?;
         Ok(())
     }
@@ -495,6 +492,18 @@ mod tests {
         let (tags, text) = split_tags("deploy tag:ops staging");
         assert_eq!(tags, vec!["ops".to_string()]);
         assert_eq!(text, "deploy staging");
+    }
+
+    #[test]
+    fn delete_works_on_a_vault_without_the_old_ai_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE relics (uid TEXT); CREATE TABLE relics_fts (uid TEXT);
+             CREATE TABLE relics_tri (uid TEXT); CREATE TABLE pending_ops (uid TEXT, op TEXT);
+             CREATE TABLE sync_rejections (uid TEXT, op TEXT);",
+        )
+        .unwrap();
+        AppDb { conn, has_rich: true }.delete_and_queue("u1", 1, false).unwrap();
     }
 
     #[test]

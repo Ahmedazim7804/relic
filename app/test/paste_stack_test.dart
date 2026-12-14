@@ -35,7 +35,6 @@ void main() {
   Future<LocalDeskRepo> repo() async {
     final r = LocalDeskRepo();
     await r.load();
-    r.setMlEnrich(false);
     r.clearStack();
     return r;
   }

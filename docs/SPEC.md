@@ -2,7 +2,7 @@
 
 Relic is a lightweight, cross-platform tool for capturing and keeping the things you copy and collect. Each captured item is a **relic** — a string, a photo, a file, or something else. Everything is captured and stored locally first; sync to a backend (Relic Cloud or your own server) is optional and opt-in. Paste is never touched; an on-demand, encrypted, fully-searchable history is reachable by hotkey (desktop) or a lens app (mobile). End-to-end encrypted, so the operator cannot read your content.
 
-**Relic is open source.** The app, the on-device AI, the sync server, the self-host build, and the CLI are all published here; the *hosted service* (Relic Cloud) is the paid convenience, and self-hosting is free. The pitch: *never lose anything you've ever copied.*
+**Relic is open source.** The app, the sync server, the self-host build, and the CLI are all published here; the *hosted service* (Relic Cloud) is the paid convenience, and self-hosting is free. The pitch: *never lose anything you've ever copied.*
 
 Status: design spec. Version 0.5 (+ 2026-07-05 reality notes).
 
@@ -240,8 +240,7 @@ passphrase (Argon2id in a web worker), and read/decrypt, add text/files, edit,
 delete, create share links, and search — all client-side in the tab. Crypto and
 wire format are byte-verified against the app (`docs/crypto.md`,
 `docs/wire-format.md`); the implementation it runs is published in `crypto/js/`.
-Semantic search is the one deliberate gap (needs the desktop ML sidecar); the UI
-points users at the apps for it.
+Search is keyword and typo matching.
 
 ---
 
@@ -324,9 +323,9 @@ afternoon. The quota is a blob budget in everything but name.
 
 ## 16. Tech stack
 
-- **App (Flutter/Dart, all platforms):** own SQLite index (`app/lib/data/relic_db.dart`), crypto from the `crypto/` package (the de-facto reference implementation), `window_manager`/`tray_manager`/`hotkey_manager`/`super_clipboard` on desktop. ML enrichment via the `sift` Rust sidecar (`relic-sift/`).
+- **App (Flutter/Dart, all platforms):** own SQLite index (`app/lib/data/relic_db.dart`), crypto from the `crypto/` package (the de-facto reference implementation), `window_manager`/`tray_manager`/`hotkey_manager`/`super_clipboard` on desktop.
 - **Web vault (TypeScript):** `hash-wasm` (Argon2id) + `@noble/ciphers` (XChaCha20-Poly1305) in the browser (`crypto/js/`); Next.js static export.
-- **Rust:** `relic-core` (format/crypto reference, historical), `relic-cli`, `relic-sift`.
+- **Rust:** `relic-core` (format/crypto reference, historical), `relic-cli`.
 - **Backend:** Cloudflare Worker (TypeScript) + R2 + D1; Stripe for billing; deployed by push-to-main CI (`wrangler` under the hood). The same worker code runs on plain Node + SQLite + local disk for self-hosting (`selfhost/`).
 
 ---
@@ -345,7 +344,7 @@ afternoon. The quota is a blob budget in everything but name.
 **Then:** macOS/Linux desktop → mobile lens (iOS first or Android first, TBD) → shortcuts surfaces.
 
 ### Out of scope / future
-- **AI auto-classification / semantic search** — deferred. Must run **client-side** over decrypted content to preserve E2E; server-side classification is permanently off the table. (Eventual goal: an auto-classification pipeline for titling/grouping the vault.) *Since shipped as `relic-sift/`, on-device.*
+- **AI auto-classification / semantic search** — deferred. Must run **client-side** over decrypted content to preserve E2E; server-side classification is permanently off the table. (Eventual goal: an auto-classification pipeline for titling/grouping the vault.) *Shipped as an on-device sidecar, later removed.*
 - Client-side OCR / text extraction to make photos and files searchable by their contents.
 - Durable Object (live push, strict ordering); needed for real-time features, not correctness.
 - Completion of the Windows `Win+V` hook.

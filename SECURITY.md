@@ -108,9 +108,6 @@ both against [`docs/wire-format.md`](./docs/wire-format.md).
 
 ## Transparency notes
 
-- **Models are downloaded, not bundled.** The on-device AI fetches its models at
-  first run from a public mirror. Nothing about your content is sent in the
-  process, and `--offline` skips the network entirely.
 - **One non-free dependency.** QR scanning for device pairing uses
   `mobile_scanner`, which wraps Google ML Kit on Android. It is a scanner, not a
   network client, and it is only reached from the pairing screen. Replacing it
